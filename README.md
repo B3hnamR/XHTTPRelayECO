@@ -21,15 +21,13 @@ Have a [Vercel token](https://vercel.com/account/tokens) with team access, a bac
 
 **Windows** · [Download the ZIP](https://github.com/B3hnamR/XHTTPRelayECO/archive/refs/heads/master.zip), extract it, and double-click [`Run-XHTTPRelayDeploy.bat`](Run-XHTTPRelayDeploy.bat).
 
-**Linux / macOS** · Download and launch from a folder where `XHTTPRelayECO` doesn't already exist.
+**Linux / macOS** · Paste this one line into Bash or Zsh to install and launch without sudo.
 
 ```bash
-mkdir XHTTPRelayECO && cd XHTTPRelayECO &&
-curl -fsSL https://github.com/B3hnamR/XHTTPRelayECO/archive/refs/heads/master.tar.gz |
-  tar -xz --strip-components=1 && bash manager.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/B3hnamR/XHTTPRelayECO/master/install.sh)
 ```
 
-Already downloaded? Run `bash manager.sh` inside the project folder.
+Run the same command again to reopen the manager or pick up a newer release. Already cloned the repository? Run `bash manager.sh` inside it.
 
 1. Sign in, check your team and plan, then select **[6] Create and deploy**.
 2. Enter the backend origin, such as `https://backend.example.com:8443`, and the inbound path, such as `/api`.
@@ -89,6 +87,8 @@ The menu uses two columns on wider terminals and stacks actions on smaller scree
 |---|---|
 | Windows 10 or 11 | Windows PowerShell 5.1 or PowerShell 7. The batch launcher changes execution policy only for its own process. |
 | Linux or macOS | Bash and PowerShell 7. For automatic installation, use `tar` and either `curl` or `wget`. The quick-start command uses `curl`. |
+
+Review [`install.sh`](install.sh) before running downloaded code. It uses `curl` and either `sha256sum` or `shasum` to download and verify the two manager files from a tagged release. Each version has its own folder under `${XDG_DATA_HOME:-$HOME/.local/share}/XHTTPRelayECO/`. The installer reuses matching files and stops if local edits are detected. Older versions, logs and snapshots stay in place. Saved profiles are shared across versions.
 
 [`manager.sh`](manager.sh) uses an existing `pwsh` or installs a user-local copy without sudo. It selects a runtime for Linux x64 or ARM64, musl x64, or macOS x64 or ARM64. If the runtime check fails, install PowerShell 7 with your package manager and run the launcher again.
 
