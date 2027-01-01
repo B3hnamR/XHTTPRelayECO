@@ -17,14 +17,11 @@
 # ----------------------------------------------------------------------------
 # Global state (in-memory only; token plaintext never written unencrypted)
 # ----------------------------------------------------------------------------
-$script:ToolVersion              = '2.0.0'  # manager release version (single source of truth)
-$script:Token                    = $null     # plaintext token, in memory only
-$script:Account                  = $null     # cached /v2/user object (the signed-in identity)
-$script:AvailableScopes          = @()       # personal + accessible team deployment scopes
-$script:SelectedScope            = $null     # selected scope record; Kind is 'personal' or 'team'
-$script:PersonalPlan             = $null     # personal workspace plan (best-effort)
-$script:PersonalBillingStatus    = $null     # personal workspace billing state (active/trialing/...)
-$script:PersonalBlocked          = $false
+$script:ToolVersion              = '2.1.0'
+$script:Token                    = $null
+$script:Account                  = $null
+$script:AvailableScopes          = @()
+$script:SelectedScope            = $null
 $script:ScopePlan                = $null     # selected deployment scope plan (best-effort)
 $script:ScopeBillingStatus       = $null     # selected deployment scope billing state
 $script:ScopeBlocked             = $false
@@ -69,18 +66,24 @@ $script:Ui = @{
 $script:Spinner = @(0x280B,0x2819,0x2839,0x2838,0x283C,0x2834,0x2826,0x2827,0x2807,0x280F) |
                   ForEach-Object { [char]$_ }
 
-# Contextual hints surfaced on the menu and at key moments.
-$script:Tips = @(
-    'Leave the project name blank to auto-generate a clean, realistic name.',
-    'The client path must equal your 3x-ui / Xray inbound path - they are the same value.',
-    'ALLOW_INSECURE=1 is only for self-signed backend certificates; leave it 0 otherwise.',
-    'Hobby supports one function region; Pro and Enterprise support multiple regions.',
-    'Pick [7], choose a project, and you jump straight into its actions menu.',
-    'A 4xx during a health check is normal: it means the relay is live and forwarding.',
-    'Every deploy writes a log and a local copy of the files under the script folder.',
-    'Use a custom domain ([10]) so your client config never shows the *.vercel.app host.'
-)
-function Get-RandomTip { return $script:Tips[(Get-Random -Maximum $script:Tips.Count)] }
+# Reserve a column to avoid automatic wrapping on Windows console hosts.
+function Get-ConsoleWidth {
+    try { $columns = $Host.UI.RawUI.WindowSize.Width } catch { $columns = 0 }
+    if ($columns -le 0) { $columns = 80 }
+    return [math]::Max(28, [math]::Min(96, [int]$columns - 3))
+}
+
+function Write-Rule {
+    Write-Host ('  ' + ([string]$script:Ui.H * (Get-ConsoleWidth))) -ForegroundColor DarkCyan
+}
+
+function Write-DeployStep {
+    param([int]$Number, [string]$Label)
+    Write-Host ''
+    Write-Host ("  {0:00} / 04   " -f $Number) -ForegroundColor Cyan -NoNewline
+    Write-Host $Label -ForegroundColor White
+    Write-Rule
+}
 
 # ----------------------------------------------------------------------------
 # Logging: a deploy session is captured to a file in <script dir>\logs\
@@ -111,9 +114,7 @@ function Start-DeployLog {
     $safe  = ($ProjectName -replace '[^a-zA-Z0-9._-]', '_')
     $script:LogFile = Join-Path $dir ("deploy-{0}-{1}.log" -f $safe, $stamp)
     Add-LogLine ("=== XHTTP Relay deploy log :: project={0} ===" -f $ProjectName)
-    $scope = if ($script:SelectedScope -and $script:SelectedScope.Kind -eq 'team') {
-        "team:$($script:SelectedScope.Slug)"
-    } else { 'personal' }
+    $scope = "team:$($script:SelectedScope.Slug)"
     $plan = if ($script:ScopePlan) { $script:ScopePlan } else { 'unknown' }
     $status = if ($script:ScopeBillingStatus) { $script:ScopeBillingStatus } else { 'unknown' }
     Add-LogLine ("scope={0} plan={1} billingStatus={2}" -f $scope, $plan, $status)
@@ -136,6 +137,14 @@ function Write-Box {
     param([string[]]$Lines, [System.ConsoleColor]$Color = 'Cyan',
           [System.ConsoleColor]$TextColor = 'White', [int]$Pad = 2)
     $u = $script:Ui
+    $max = (Get-ConsoleWidth) - 2 - 2 * $Pad
+    $Lines = foreach ($line in $Lines) {
+        while ($line.Length -gt $max) {
+            $line.Substring(0,$max)
+            $line = $line.Substring($max)
+        }
+        [string]$line
+    }
     $w = 0
     foreach ($l in $Lines) { if ($l.Length -gt $w) { $w = $l.Length } }
     $inner = $w + ($Pad * 2)
@@ -152,8 +161,8 @@ function Write-Title {
     param([string]$T)
     Add-LogLine $T
     Write-Host ""
-    Write-Host ("  {0} {1}" -f $script:Ui.ARR, $T) -ForegroundColor Magenta
-    Write-Host ("  " + ([string]$script:Ui.H * ($T.Length + 2))) -ForegroundColor DarkMagenta
+    Write-Host ("  {0} {1}" -f $script:Ui.ARR, $T) -ForegroundColor Cyan
+    Write-Rule
 }
 function Write-Info { param([string]$T) Add-LogLine $T 'INFO';  Write-Host ("  {0} {1}" -f $script:Ui.INFO, $T) -ForegroundColor Gray }
 function Write-Ok   { param([string]$T) Add-LogLine $T 'OK';    Write-Host ("  {0} {1}" -f $script:Ui.OK,   $T) -ForegroundColor Green }
@@ -164,26 +173,25 @@ function Write-Tip  { param([string]$T) Add-LogLine ("TIP: $T") 'TIP'; Write-Hos
 # Aligned "label: value" line with a dim label and bright value.
 function Write-KeyVal {
     param([string]$Key, [string]$Value, [System.ConsoleColor]$ValueColor = 'White')
-    Write-Host ("    {0,-13}" -f $Key) -ForegroundColor DarkGray -NoNewline
+    Write-Host ("    {0,-14} " -f $Key) -ForegroundColor Gray -NoNewline
     Write-Host $Value -ForegroundColor $ValueColor
 }
 
 function Show-Banner {
-    # Center each line within the box so the title stays balanced even though
-    # the GitHub URL is the widest line.
-    $lines = @(
-        'X H T T P   R E L A Y   D E P L O Y E R',
-        ("v{0}  {1}  by @B3hnamR" -f $script:ToolVersion, $script:Ui.DOT),
-        'Github : https://github.com/B3hnamR/XHTTPRelayECO'
-    )
-    $w = 0
-    foreach ($l in $lines) { if ($l.Length -gt $w) { $w = $l.Length } }
-    $centered = foreach ($l in $lines) {
-        $left = [int][math]::Floor(($w - $l.Length) / 2)
-        (' ' * $left) + $l
+    param([switch]$Compact)
+    $width = Get-ConsoleWidth
+    $label = "XHTTP RELAY   /   Vercel"
+    if ($width -lt 38) { $label = 'XHTTP RELAY' }
+    $version = "v$script:ToolVersion"
+    Write-Host ''
+    Write-Host ('  ' + $label.PadRight($width - $version.Length)) -ForegroundColor Cyan -NoNewline
+    Write-Host $version -ForegroundColor White
+    Write-Rule
+    if (!$Compact) {
+        Write-Host '  by @B3hnamR' -ForegroundColor Gray
+        Write-Host '  https://github.com/B3hnamR/XHTTPRelayECO' -ForegroundColor DarkCyan
+        Write-Host ''
     }
-    Write-Host ""
-    Write-Box -Color Cyan -TextColor White -Pad 3 -Lines (@('') + $centered + @(''))
 }
 
 # Mask sensitive values for display (never print full secrets).
@@ -298,13 +306,21 @@ function ConvertFrom-SecureStringToPlain {
 # Home directory of the current user, cross-platform. On Windows $env:USERPROFILE
 # is set; on Linux/macOS it is empty, so fall back to $env:HOME (then to .NET).
 function Get-HomeDir {
-    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { return $env:USERPROFILE }
+    if ($script:IsWindowsOS -and ![string]::IsNullOrWhiteSpace($env:USERPROFILE)) { return $env:USERPROFILE }
     if (-not [string]::IsNullOrWhiteSpace($env:HOME))        { return $env:HOME }
     return [Environment]::GetFolderPath('UserProfile')
 }
 function Get-ConfigDir   { return (Join-Path (Get-HomeDir) '.xhttp-relay') }
 function Get-TokenPath   { return (Join-Path (Get-ConfigDir) 'token.dat') }          # legacy single-token path
 function Get-ProfilesDir { return (Join-Path (Get-ConfigDir) 'profiles') }
+
+function Set-PrivateAccess {
+    param([string]$Path, [switch]$Directory)
+    if ($script:IsWindowsOS) { return }
+    $mode = if ($Directory) { '700' } else { '600' }
+    & chmod $mode $Path
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to restrict access to the profile store.' }
+}
 
 # Sanitize a user-supplied profile name into a safe file stem.
 function Format-ProfileName {
@@ -372,8 +388,8 @@ function Save-ProfileScopePreference {
         teamSlug  = if ($script:SelectedScope.Kind -eq 'team') { [string]$script:SelectedScope.Slug } else { $null }
     }
     try {
-        $payload | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $path -Encoding UTF8
-        try { if (-not $script:IsWindowsOS) { & chmod 600 $path 2>$null } } catch { }
+        $payload | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $path -Encoding UTF8 -Force -ErrorAction Stop
+        Set-PrivateAccess $path
         return $true
     } catch {
         Write-Warn ("Could not save the deployment-scope preference for profile '{0}'." -f $Name)
@@ -393,21 +409,31 @@ function Save-ActiveProfileScopePreference {
 # Windows this returns $null so the caller uses DPAPI instead. The key file uses
 # a leading-dot, non-.dat name so it is never picked up as a saved profile.
 function Get-VaultKey {
+    param([switch]$Create)
     if ($script:IsWindowsOS) { return $null }
     $dir = Get-ProfilesDir
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    Set-PrivateAccess $dir -Directory
     $keyPath = Join-Path $dir '.vaultkey'
-    if (Test-Path $keyPath) {
-        try {
-            $k = [Convert]::FromBase64String((Get-Content -LiteralPath $keyPath -Raw).Trim())
-            if ($k.Length -eq 32) { return $k }
-        } catch { }
+    if (Test-Path -LiteralPath $keyPath) {
+        Set-PrivateAccess $keyPath
+        $k = [Convert]::FromBase64String([IO.File]::ReadAllText($keyPath).Trim())
+        if ($k.Length -ne 32) { throw 'Invalid key length.' }
+        return ,$k
+    }
+    if (!$Create -or (Get-ChildItem -LiteralPath $dir -Filter '*.dat' -File -Force -ErrorAction Stop)) {
+        throw 'Missing profile key.'
     }
     $key = New-Object byte[] 32
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($key)
-    Set-Content -LiteralPath $keyPath -Value ([Convert]::ToBase64String($key)) -Encoding ASCII
-    try { & chmod 600 $keyPath 2>$null } catch { }   # owner-only on Unix
-    return $key
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($key) } finally { $rng.Dispose() }
+    # CreateNew prevents two concurrent first launches from replacing the key.
+    $stream = [IO.File]::Open($keyPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try {
+        Set-PrivateAccess $keyPath
+        $bytes = [Text.Encoding]::ASCII.GetBytes([Convert]::ToBase64String($key))
+        $stream.Write($bytes, 0, $bytes.Length)
+    } finally { $stream.Dispose() }
+    return ,$key
 }
 
 # One-time migration: if the old token.dat exists and no 'default' profile does,
@@ -430,7 +456,7 @@ function Get-SavedProfiles {
     Convert-LegacyToken
     $dir = Get-ProfilesDir
     if (-not (Test-Path $dir)) { return @() }
-    return @(Get-ChildItem -LiteralPath $dir -Filter '*.dat' -File -ErrorAction SilentlyContinue |
+    return @(Get-ChildItem -LiteralPath $dir -Filter '*.dat' -File -Force -ErrorAction SilentlyContinue |
              ForEach-Object { $_.BaseName } | Sort-Object)
 }
 
@@ -459,9 +485,15 @@ function Save-CurrentToken {
     # Windows: ConvertFrom-SecureString uses DPAPI for the current user by default.
     # Linux/macOS: pass -Key so it uses portable AES-256 instead (DPAPI is absent).
     $sec = ConvertTo-SecureString $script:Token -AsPlainText -Force
-    $key = Get-VaultKey
-    $enc = if ($key) { ConvertFrom-SecureString $sec -Key $key } else { ConvertFrom-SecureString $sec }
-    Set-Content -Path $path -Value $enc -Encoding ASCII
+    try {
+        $key = Get-VaultKey -Create
+        $enc = if ($key) { ConvertFrom-SecureString $sec -Key $key -ErrorAction Stop } else { ConvertFrom-SecureString $sec -ErrorAction Stop }
+        Set-Content -LiteralPath $path -Value $enc -Encoding ASCII -Force -ErrorAction Stop
+        Set-PrivateAccess $path
+    } catch {
+        Write-Err 'Could not save this profile. Check the profile directory permissions and existing vault key.'
+        return
+    }
     $script:ActiveProfile = $Name
     [void](Save-ProfileScopePreference -Name $Name)
     $how = if ($script:IsWindowsOS) { 'DPAPI' } else { 'AES-256 + 0600 key file' }
@@ -501,8 +533,9 @@ function Load-SavedToken {
     $path = Get-ProfilePath $Name
     if (-not (Test-Path $path)) { Write-Err ("No saved profile named '{0}'." -f $Name); return $false }
     try {
-        $enc = (Get-Content -Path $path -Raw).Trim()
         $key = Get-VaultKey                        # $null on Windows -> DPAPI decrypt
+        Set-PrivateAccess $path
+        $enc = (Get-Content -LiteralPath $path -Raw -ErrorAction Stop).Trim()
         $sec = if ($key) { ConvertTo-SecureString $enc -Key $key } else { ConvertTo-SecureString $enc }
         $script:Token = (ConvertFrom-SecureStringToPlain $sec).Trim()
         $script:ActiveProfile = $Name
@@ -617,7 +650,8 @@ function Invoke-VercelApi {
     # Build query string (always include teamId when a team scope is selected).
     $params = @{}
     if ($Query) { foreach ($k in $Query.Keys) { $params[$k] = $Query[$k] } }
-    if ($IncludeTeam -and $script:SelectedScope -and $script:SelectedScope.Kind -eq 'team') {
+    if ($IncludeTeam) {
+        if (!(Ensure-Login)) { return $null }
         $params['teamId'] = [string]$script:SelectedScope.Id
     }
     if ($params.Count -gt 0) {
@@ -640,14 +674,38 @@ function Invoke-VercelApi {
         $irmArgs['Body'] = $json
     }
 
-    try {
-        $result = Invoke-RestMethod @irmArgs
-        $script:LastApiOk = $true
-        return $result
-    } catch {
-        $script:LastApiOk = $false
-        Write-Err ("API error [{0} {1}]: {2}" -f $Method, $Path, (Get-ApiErrorMessage $_))
-        return $null
+    $irmArgs.TimeoutSec = 45
+    $irmArgs.MaximumRedirection = 0
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            if ($Path -eq '/v1/billing/charges') {
+                $result = (Invoke-WebRequest @irmArgs -UseBasicParsing).Content
+                if ($result -is [byte[]]) { $result = [Text.Encoding]::UTF8.GetString($result) }
+            } else {
+                $result = Invoke-RestMethod @irmArgs
+            }
+            $script:LastApiOk = $true
+            if ($Path -eq '/v10/projects' -and $result -is [array]) { return ,$result }
+            return $result
+        } catch {
+            $response = $_.Exception.Response
+            $status = [int]$response.StatusCode
+            if ($Method -eq 'GET' -and $attempt -lt 2 -and $status -in @(0,408,429,500,502,503,504)) {
+                $delay = 2 * ($attempt + 1)
+                if ($response) {
+                    $retry = [string]$response.Headers['Retry-After']
+                    if (!$retry) { $retry = [string]$response.Headers.RetryAfter }
+                    if ($retry -match '^\d+$') { $delay = [Math]::Max($delay, [int]$retry) }
+                }
+                if ($delay -le 15) {
+                    Write-Warn "GET $Path failed ($status). Retrying in $delay seconds."
+                    Start-Sleep -Seconds $delay
+                    continue
+                }
+            }
+            Write-Err ("API error [{0} {1}, HTTP {2}]: {3}" -f $Method, $Path, $status, (Get-ApiErrorMessage $_))
+            return $null
+        }
     }
 }
 
@@ -656,7 +714,7 @@ function Invoke-VercelApi {
 # ----------------------------------------------------------------------------
 function Ensure-Login {
     if (-not $script:Token) { Write-Err "Please login first ([1] login or [2] load saved token)."; return $false }
-    if (-not $script:SelectedScope) {
+    if ($script:SelectedScope.Kind -ne 'team' -or !$script:SelectedScope.Id) {
         Write-Err "No deployment scope is selected. Use [15] to choose one."
         return $false
     }
@@ -665,6 +723,10 @@ function Ensure-Login {
 function Ensure-Project {
     if (-not (Ensure-Login)) { return $false }
     if (-not $script:SelectedProject) { Write-Err "No project selected. Use [6] create or [7] select."; return $false }
+    if ($script:SelectedProject.accountId -cne $script:SelectedScope.Id) {
+        Write-Err "Selected project does not belong to this team. Select it again."
+        return $false
+    }
     return $true
 }
 
@@ -722,15 +784,15 @@ function Format-PlanLabel {
 
 function New-DeploymentScopeRecord {
     param(
-        [Parameter(Mandatory)][ValidateSet('personal','team')][string]$Kind,
+        [Parameter(Mandatory)][ValidateSet('team')][string]$Kind,
         [Parameter(Mandatory)]$Source,
         [bool]$IsDefault = $false
     )
     return [PSCustomObject]@{
         Kind          = $Kind
-        Id            = if ($Kind -eq 'team') { [string]$Source.id } else { $null }
-        Slug          = if ($Kind -eq 'team') { [string]$Source.slug } else { [string]$Source.username }
-        Name          = if ($Kind -eq 'team') { [string]$Source.name } else { [string]$Source.username }
+        Id            = [string]$Source.id
+        Slug          = [string]$Source.slug
+        Name          = [string]$Source.name
         Plan          = Get-PlanFromObject $Source
         BillingStatus = Get-BillingStatusFromObject $Source
         Blocked       = Test-ObjectBlocked $Source
@@ -743,9 +805,6 @@ function Clear-AccountScopeState {
     param([switch]$ClearAccount)
     $script:AvailableScopes = @()
     $script:SelectedScope = $null
-    $script:PersonalPlan = $null
-    $script:PersonalBillingStatus = $null
-    $script:PersonalBlocked = $false
     $script:ScopePlan = $null
     $script:ScopeBillingStatus = $null
     $script:ScopeBlocked = $false
@@ -784,15 +843,10 @@ function Get-AllTeams {
 function Initialize-DeploymentScopes {
     if (-not $script:Account) { return }
     $defaultTeamId = [string]$script:Account.defaultTeamId
-    $personal = New-DeploymentScopeRecord -Kind personal -Source $script:Account `
-        -IsDefault ([string]::IsNullOrWhiteSpace($defaultTeamId))
-    $script:PersonalPlan = $personal.Plan
-    $script:PersonalBillingStatus = $personal.BillingStatus
-    $script:PersonalBlocked = [bool]$personal.Blocked
-
-    $scopes = @($personal)
+    $scopes = @()
     $teams = @(Get-AllTeams)
     foreach ($team in $teams) {
+        if (!$team.id) { $script:TeamListComplete = $false; continue }
         $scopes += New-DeploymentScopeRecord -Kind team -Source $team `
             -IsDefault ([string]$team.id -ceq $defaultTeamId)
     }
@@ -802,7 +856,7 @@ function Initialize-DeploymentScopes {
     } elseif ($defaultTeamId -and -not (@($scopes | Where-Object {
         $_.Kind -eq 'team' -and [string]$_.Id -ceq $defaultTeamId
     }).Count)) {
-        Write-Warn "Vercel's default team is not accessible to this token; Personal will be suggested."
+        Write-Warn "The default team is unavailable. Select an accessible team explicitly."
     }
 }
 
@@ -810,7 +864,6 @@ function Test-ScopePreferenceAvailable {
     param([object[]]$Scopes, $Preference)
     if (-not $Preference) { return $false }
     foreach ($scope in @($Scopes)) {
-        if ($Preference.Kind -eq 'personal' -and $scope.Kind -eq 'personal') { return $true }
         if ($Preference.Kind -eq 'team' -and $scope.Kind -eq 'team' -and
             [string]$scope.Id -ceq [string]$Preference.Id) { return $true }
     }
@@ -826,7 +879,6 @@ function Get-PreferredScopeIndex {
     $items = @($Scopes)
     if ($Preference) {
         for ($i = 0; $i -lt $items.Count; $i++) {
-            if ($Preference.Kind -eq 'personal' -and $items[$i].Kind -eq 'personal') { return $i }
             if ($Preference.Kind -eq 'team' -and $items[$i].Kind -eq 'team' -and
                 [string]$items[$i].Id -ceq [string]$Preference.Id) { return $i }
         }
@@ -835,9 +887,6 @@ function Get-PreferredScopeIndex {
         for ($i = 0; $i -lt $items.Count; $i++) {
             if ($items[$i].Kind -eq 'team' -and [string]$items[$i].Id -ceq $DefaultTeamId) { return $i }
         }
-    }
-    for ($i = 0; $i -lt $items.Count; $i++) {
-        if ($items[$i].Kind -eq 'personal') { return $i }
     }
     return 0
 }
@@ -888,15 +937,10 @@ function Set-DeploymentScope {
     if ($oldKey -cne $newKey) { $script:SelectedProject = $null }
 
     $source = $Scope.Source
-    if ($Scope.Kind -eq 'team') {
-        $detail = Invoke-VercelApi -Method 'GET' -Path ("/v2/teams/{0}" -f $Scope.Id) -IncludeTeam $false
-        if ($detail) {
-            $source = if ($detail.team) { $detail.team } else { $detail }
-        }
-        else { Write-Warn "Could not refresh this team's billing metadata; using the team-list values." }
-    } else {
-        $source = $script:Account
-    }
+    $detail = Invoke-VercelApi -Method GET -Path ("/v2/teams/{0}" -f $Scope.Id) -IncludeTeam $false
+    if ($detail) {
+        $source = if ($detail.team) { $detail.team } else { $detail }
+    } else { Write-Warn 'Using team-list billing data. Team details unavailable.' }
 
     $refreshedPlan = Get-PlanFromObject $source
     $refreshedStatus = Get-BillingStatusFromObject $source
@@ -909,7 +953,7 @@ function Set-DeploymentScope {
     $script:ScopeBillingStatus = $Scope.BillingStatus
     $script:ScopeBlocked = [bool]$Scope.Blocked
 
-    $kindLabel = if ($Scope.Kind -eq 'team') { "Team $($Scope.Slug)" } else { "Personal $($Scope.Name)" }
+    $kindLabel = "Team $($Scope.Slug)"
     $planLabel = Format-PlanLabel -Plan $script:ScopePlan -BillingStatus $script:ScopeBillingStatus -Blocked $script:ScopeBlocked
     Write-Ok ("Deployment scope: {0} - {1}" -f $kindLabel, $planLabel)
     [void](Test-DeploymentScopeStatus -User $source -Label $kindLabel)
@@ -923,7 +967,7 @@ function Select-DeploymentScope {
         [switch]$Persist
     )
     $scopes = @($script:AvailableScopes)
-    if ($scopes.Count -eq 0) { Write-Err "No deployment scopes are available."; return $false }
+    if ($scopes.Count -eq 0) { Write-Err "No accessible team found. Check token permissions or retry with [15]."; return $false }
 
     $preferredAvailable = Test-ScopePreferenceAvailable -Scopes $scopes -Preference $PreferredScope
     if ($PreferredScope -and -not $preferredAvailable) {
@@ -953,13 +997,10 @@ function Select-DeploymentScope {
     for ($i = 0; $i -lt $scopes.Count; $i++) {
         $scope = $scopes[$i]
         $planLabel = Format-PlanLabel -Plan $scope.Plan -BillingStatus $scope.BillingStatus -Blocked ([bool]$scope.Blocked)
-        $scopeLabel = if ($scope.Kind -eq 'team') { "Team: $($scope.Name) (slug: $($scope.Slug))" }
-                      else { "Personal: $($scope.Name)" }
+        $scopeLabel = "Team: $($scope.Name) (slug: $($scope.Slug))"
         $markers = @()
         if ($scope.IsDefault) { $markers += 'Vercel default' }
-        if ($PreferredScope -and (($PreferredScope.Kind -eq 'personal' -and $scope.Kind -eq 'personal') -or
-            ($PreferredScope.Kind -eq 'team' -and $scope.Kind -eq 'team' -and
-             [string]$PreferredScope.Id -ceq [string]$scope.Id))) { $markers += 'remembered' }
+        if ($PreferredScope -and $PreferredScope.Id -ceq $scope.Id) { $markers += 'remembered' }
         $markerText = if ($markers.Count -gt 0) { ' [' + ($markers -join ', ') + ']' } else { '' }
         Write-Host ("  [{0}] {1} - {2}{3}" -f $i, $scopeLabel, $planLabel, $markerText)
     }
@@ -994,16 +1035,10 @@ function Switch-DeploymentScope {
     } else { $null }
     $previousScopes = @($script:AvailableScopes)
     $previousComplete = $script:TeamListComplete
-    $previousPersonalPlan = $script:PersonalPlan
-    $previousPersonalStatus = $script:PersonalBillingStatus
-    $previousPersonalBlocked = $script:PersonalBlocked
     Initialize-DeploymentScopes
     if (-not $script:TeamListComplete) {
         $script:AvailableScopes = $previousScopes
         $script:TeamListComplete = $previousComplete
-        $script:PersonalPlan = $previousPersonalPlan
-        $script:PersonalBillingStatus = $previousPersonalStatus
-        $script:PersonalBlocked = $previousPersonalBlocked
         Write-Warn "Scope switching was cancelled because the current team list could not be verified."
         return
     }
@@ -1054,7 +1089,7 @@ function Complete-Login {
 function Get-SuggestedMaxDuration {
     $plan = $script:ScopePlan
     switch ($plan) {
-        'enterprise' { return 900 }
+        'enterprise' { return 300 }
         'pro'        { return 300 }
         'hobby'      { return 60 }
         default      { return 60 }   # safest universal default
@@ -1079,11 +1114,7 @@ function Show-AccountInfo {
     $u = Invoke-VercelApi -Method 'GET' -Path '/v2/user' -IncludeTeam $false
     if (-not $u) { return }
     $user = $u.user
-    $personalPlan = Format-PlanLabel -Plan (Get-PlanFromObject $user) `
-        -BillingStatus (Get-BillingStatusFromObject $user) -Blocked (Test-ObjectBlocked $user)
-    $scopeLabel = if ($script:SelectedScope.Kind -eq 'team') {
-        "Team $($script:SelectedScope.Name) ($($script:SelectedScope.Slug))"
-    } else { "Personal $($user.username)" }
+    $scopeLabel = "Team $($script:SelectedScope.Name) ($($script:SelectedScope.Slug))"
     $scopePlan = Format-PlanLabel -Plan $script:ScopePlan `
         -BillingStatus $script:ScopeBillingStatus -Blocked $script:ScopeBlocked
 
@@ -1092,7 +1123,7 @@ function Show-AccountInfo {
     Write-KeyVal 'Name' ([string]$user.name) 'White'
     Write-KeyVal 'Email' ([string]$user.email) 'White'
     Write-KeyVal 'User ID' ([string]$user.id) 'Gray'
-    Write-KeyVal 'Personal plan' $personalPlan 'White'
+    Write-KeyVal 'Team ID' $script:SelectedScope.Id 'Gray'
     Write-KeyVal 'Deploy scope' $scopeLabel 'Green'
     Write-KeyVal 'Scope plan' $scopePlan 'White'
     $prof = if ($script:ActiveProfile) { $script:ActiveProfile } else { '(not saved)' }
@@ -1139,23 +1170,32 @@ function Format-UsageCycle {
     } catch { return '' }
 }
 
-# The dashboard-only usage endpoint silently defaults to user.defaultTeamId when
-# no teamId is supplied. Never accept those metrics as Personal workspace data.
+# Only accept dashboard data matching the selected team.
 function Test-UsageSummaryMatchesScope {
     param($Summary, $Scope)
-    if (-not $Summary -or -not $Scope) { return $false }
-    $reportedTeamId = [string]$Summary.teamId
-    $reportedPlan = if ($Summary.plan) { ([string]$Summary.plan).Trim().ToLowerInvariant() } else { '' }
-    $scopePlan = if ($Scope.Plan) { ([string]$Scope.Plan).Trim().ToLowerInvariant() } else { '' }
-    if ($Scope.Kind -eq 'team') {
-        return -not [string]::IsNullOrWhiteSpace($reportedTeamId) -and
-               $reportedTeamId -ceq [string]$Scope.Id
+    return ($Scope.Kind -eq 'team' -and $Scope.Id -and $Summary.teamId -ceq $Scope.Id)
+}
+
+function Show-BillingCharges {
+    # Query a short, explicit window. Daily FOCUS charges are separate from quota usage.
+    $end = [DateTime]::UtcNow.Date
+    $query = @{ from = $end.AddDays(-7).ToString('o'); to = $end.ToString('o') }
+    $data = Invoke-VercelApi -Method GET -Path '/v1/billing/charges' -Query $query
+    if (!$script:LastApiOk) { Write-Warn 'Billing data unavailable for this team.'; return }
+    $totals = @{}
+    try {
+        foreach ($line in ($data -split "\r?\n")) {
+            if (!$line.Trim()) { continue }
+            $entry = $line | ConvertFrom-Json -ErrorAction Stop
+            $currency = $entry.BillingCurrency
+            if (!$currency -or $null -eq $entry.BilledCost) { throw 'Invalid billing row' }
+            $totals[$currency] = [decimal]$totals[$currency] + [decimal]$entry.BilledCost
+        }
+    } catch { Write-Warn 'Incomplete billing data. No total displayed.'; return }
+    if (!$totals.Count) { Write-Info 'No charges returned for the previous seven UTC days.' }
+    foreach ($currency in $totals.Keys) {
+        Write-KeyVal "Billed (7 days, $currency)" ('{0:N4}' -f $totals[$currency]) 'White'
     }
-    if (-not [string]::IsNullOrWhiteSpace($reportedTeamId)) { return $false }
-    # An unscoped dashboard call is only plausibly Personal when Vercel itself
-    # says Personal is the default workspace. Otherwise it cannot be proven.
-    if (-not $Scope.IsDefault) { return $false }
-    return -not ($reportedPlan -and $scopePlan -and $reportedPlan -ne $scopePlan)
 }
 
 function Show-AccountUsage {
@@ -1176,18 +1216,10 @@ function Show-AccountUsage {
     $status = Format-PlanLabel -Plan $script:ScopePlan `
         -BillingStatus $script:ScopeBillingStatus -Blocked $script:ScopeBlocked
     Write-KeyVal 'Scope plan' $status 'White'
-    $scopeText = if ($script:SelectedScope.Kind -eq 'team') { "Team $($script:SelectedScope.Slug)" }
-                 else { "Personal $($script:Account.username)" }
-    Write-KeyVal 'Deploy scope' $scopeText 'White'
-    if ($scopeMismatch) {
-        Write-Host ""
-        if ($script:SelectedScope.Kind -eq 'personal') {
-            Write-Warn "Vercel returned usage for the default team, not the selected Personal scope."
-            Write-Warn "Personal usage is unavailable from this endpoint; team metrics were ignored."
-        } else {
-            Write-Warn "Vercel returned usage for a different workspace; those metrics were ignored."
-        }
-    }
+    Write-KeyVal 'Deploy scope' "Team $($script:SelectedScope.Slug)" 'White'
+    if ($scopeMismatch) { Write-Warn 'Unverified team usage was ignored.' }
+    if ($script:ScopePlan -in @('pro','enterprise')) { Show-BillingCharges }
+
 
     # Billing cycle.
     if ($r) {
@@ -1195,24 +1227,24 @@ function Show-AccountUsage {
         if ($cycle) { Write-KeyVal 'Cycle' $cycle 'Gray' }
     }
 
-    # Usage rows: id / label / type / fallback-limit mirror BehnamBot VERCEL_USAGE_ROWS.
+    # Use only limits reported by the selected team.
     $rows = @(
-        @{ id = 'networking-fast-data-transfer';        label = 'Fast Data Transfer';        type = 'gb';       limit = '100.00 GB' }
-        @{ id = 'networking-fast-origin-transfer';      label = 'Fast Origin Transfer';      type = 'gb';       limit = '10.00 GB' }
-        @{ id = 'networking-edge-requests';             label = 'Edge Requests';             type = 'count';    limit = '1,000,000' }
-        @{ id = 'vercel-functions-invocations';         label = 'Function Invocations';      type = 'count';    limit = '1,000,000' }
-        @{ id = 'networking-edge-request-cpu-duration'; label = 'Edge Request CPU Duration'; type = 'duration'; limit = '1h' }
-        @{ id = 'vercel-functions-fluid-duration';      label = 'Fluid Provisioned Memory';  type = 'gbhr';     limit = '360.0 GB-Hrs' }
-        @{ id = 'vercel-functions-fluid-cpu-duration';  label = 'Fluid Active CPU';          type = 'duration'; limit = '4h' }
-        @{ id = 'networking-microfrontends-routing';    label = 'Microfrontends Routing';    type = 'count';    limit = '50,000' }
-        @{ id = 'isr-reads';                            label = 'ISR Reads';                 type = 'count';    limit = '1,000,000' }
-        @{ id = 'isr-writes';                           label = 'ISR Writes';                type = 'count';    limit = '200,000' }
+        @{ id = 'networking-fast-data-transfer';        label = 'Fast Data Transfer';        type = 'gb' }
+        @{ id = 'networking-fast-origin-transfer';      label = 'Fast Origin Transfer';      type = 'gb' }
+        @{ id = 'networking-edge-requests';             label = 'Edge Requests';             type = 'count' }
+        @{ id = 'vercel-functions-invocations';         label = 'Function Invocations';      type = 'count' }
+        @{ id = 'networking-edge-request-cpu-duration'; label = 'Edge Request CPU Duration'; type = 'duration' }
+        @{ id = 'vercel-functions-fluid-duration';      label = 'Fluid Provisioned Memory';  type = 'gbhr' }
+        @{ id = 'vercel-functions-fluid-cpu-duration';  label = 'Fluid Active CPU';          type = 'duration' }
+        @{ id = 'networking-microfrontends-routing';    label = 'Microfrontends Routing';    type = 'count' }
+        @{ id = 'isr-reads';                            label = 'ISR Reads';                 type = 'count' }
+        @{ id = 'isr-writes';                           label = 'ISR Writes';                type = 'count' }
     )
 
     $usage = if ($r -and $r.data) { @($r.data.usage) } else { @() }
     if (-not $usage -or $usage.Count -eq 0) {
         Write-Host ""
-        Write-Warn "Usage summary is unavailable for this token/scope (showing limits only)."
+        Write-Warn "Usage summary is unavailable for this team."
     }
 
     # Index returned items by id and by normalized title.
@@ -1230,10 +1262,10 @@ function Show-AccountUsage {
         if ($item) {
             $val = Format-UsageValue $item.value $row.type
             if ($null -ne $item.limit -and ([double]$item.limit) -gt 0) { $lim = Format-UsageValue $item.limit $row.type }
-            else { $lim = $row.limit }
+            else { $lim = 'unknown' }
         } else {
-            $val = Format-UsageValue 0 $row.type
-            $lim = $row.limit
+            $val = 'unavailable'
+            $lim = 'unknown'
         }
         Write-Host ("{0}: {1} / {2}" -f $row.label, $val, $lim)
     }
@@ -1242,40 +1274,106 @@ function Show-AccountUsage {
 # ----------------------------------------------------------------------------
 # Projects: list / select / create / delete
 # ----------------------------------------------------------------------------
+function Get-ProductionHost {
+    param($Deployment)
+    if (!$Deployment -or $Deployment.aliasError -or $Deployment.readyState -ne 'READY' -or
+        !$Deployment.aliasAssigned -or $Deployment.target -ne 'production') { return '' }
+    if ($Deployment.projectId) {
+        if ($Deployment.projectId -cne $script:SelectedProject.id) { return '' }
+    } else {
+        # Some response variants omit projectId. Confirm the current production target.
+        $project = Invoke-VercelApi -Method GET -Path "/v9/projects/$($script:SelectedProject.id)"
+        if (!$Deployment.id -or $project.accountId -cne $script:SelectedScope.Id -or
+            $project.targets.production.id -cne $Deployment.id) { return '' }
+    }
+    $aliases = @($Deployment.alias | Where-Object { $_ -match '^[a-z0-9.-]+\.vercel\.app$' })
+    $preferred = "$($script:SelectedProject.name).vercel.app"
+    if ($aliases -contains $preferred) { return $preferred }
+    if ($aliases.Count) { return $aliases[0] }
+    return ''
+}
+
 function Set-SelectedProject {
     param($P)
-    # Always present the stable, short production host (<name>.vercel.app),
-    # never the long per-deploy URL.
     $script:SelectedProject = [PSCustomObject]@{
         id         = $P.id
         name       = $P.name
         framework  = $P.framework
-        url        = "$($P.name).vercel.app"
+        accountId  = $P.accountId
+        url        = ''
+        regions    = @($P.resourceConfig.functionDefaultRegions)
+        fluid      = $P.resourceConfig.fluid
+        runtime    = $P.nodeVersion
         backendUrl = ''   # cached for the region auto-hint on redeploy
         path       = ''   # cached single path (client = inbound) for templates
+    }
+    if ($P.targets.production.id) {
+        $current = Invoke-VercelApi -Method GET -Path "/v13/deployments/$($P.targets.production.id)"
+        $script:SelectedProject.url = Get-ProductionHost $current
     }
 }
 
 function Show-Projects {
-    if (-not (Ensure-Login)) { return $null }
-    $res = Invoke-VercelApi -Method 'GET' -Path '/v9/projects' -Query @{ limit = '100' }
-    if (-not $res) { return $null }
-    $projects = @($res.projects)
-    if ($projects.Count -eq 0) { Write-Info "No projects found in this scope."; return @() }
-
-    Write-Title "Projects"
-    for ($i = 0; $i -lt $projects.Count; $i++) {
-        $p = $projects[$i]
-        $fw = if ($p.framework) { $p.framework } else { '(none / Other)' }
-        Write-Host ("  {0} " -f $script:Ui.DOT) -ForegroundColor DarkCyan -NoNewline
-        Write-Host ("[{0}] " -f $i) -ForegroundColor Cyan -NoNewline
-        Write-Host $p.name -ForegroundColor White
-        Write-KeyVal 'url'     ("https://{0}.vercel.app" -f $p.name) 'Green'
-        Write-KeyVal 'id'      $p.id 'Gray'
-        Write-KeyVal 'type'    $fw 'Gray'
-        Write-KeyVal 'updated' (Format-Epoch $p.updatedAt) 'Gray'
+    param([switch]$Pick)
+    if (!(Ensure-Login)) { Pause-Menu; return }
+    $all = @(Get-AllProjects)
+    if (!$script:ProjectListComplete) { Write-Err 'Project list incomplete. Retry before selecting.'; Pause-Menu; return }
+    if (!$all.Count) { Write-Info 'No projects yet. Use [6] to create one.'; Pause-Menu; return }
+    $rows = $all
+    $offset = 0
+    $pageSize = 10
+    $filter = ''
+    while ($true) {
+        Clear-Screen
+        $width = Get-ConsoleWidth
+        $last = [math]::Min($offset + $pageSize, $rows.Count)
+        Write-Title ("Projects / {0}   {1}-{2} of {3}" -f $script:SelectedScope.Slug, ($offset + 1), $last, $rows.Count)
+        if ($filter) { Write-Info "Filter: $filter" }
+        $nameWidth = if ($width -ge 60) { $width - 37 } else { $width - 8 }
+        for ($i = $offset; $i -lt $last; $i++) {
+            $p = $rows[$i]
+            $marker = if ($p.id -ceq $script:SelectedProject.id) { '*' } else { ' ' }
+            Write-Host ("  {0}{1,4}  " -f $marker,$i) -ForegroundColor Cyan -NoNewline
+            Write-Host (Format-MenuField $p.name $nameWidth) -ForegroundColor White -NoNewline
+            if ($width -ge 60) {
+                $state = if ($p.targets.production.readyState) { $p.targets.production.readyState } else { '-' }
+                $color = if ($state -eq 'READY') { 'Green' } elseif ($state -eq 'ERROR') { 'Red' } else { 'Gray' }
+                Write-Host (Format-MenuField $state 13) -ForegroundColor $color -NoNewline
+                Write-Host (Format-Epoch $p.updatedAt) -ForegroundColor Gray
+            } else { Write-Host '' }
+        }
+        Write-Rule
+        if ($rows.Count -gt $pageSize) { Write-Info 'N next   P previous' }
+        Write-Info '/text search   / reset   Q back'
+        $verb = if ($Pick) { 'Open' } else { 'Details' }
+        $entry = (Read-Host "  $verb by number or command").Trim()
+        if (!$entry -or $entry -eq 'q') { return }
+        if ($entry -eq 'n' -and $last -lt $rows.Count) { $offset = $last; continue }
+        if ($entry -eq 'p' -and $offset -gt 0) { $offset -= $pageSize; continue }
+        if ($entry.StartsWith('/')) {
+            $term = $entry.Substring(1).Trim()
+            $found = @($all | Where-Object { $_.name.IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -ge 0 })
+            if ($found.Count) { $rows = $found; $offset = 0; $filter = $term }
+            else { Write-Warn 'No matching projects.'; Pause-Menu }
+            continue
+        }
+        $idx = -1
+        if (![int]::TryParse($entry,[ref]$idx) -or $idx -lt $offset -or $idx -ge $last) {
+            Write-Warn 'Choose a visible number or enter /text to search.'; Pause-Menu; continue
+        }
+        $project = $rows[$idx]
+        if ($Pick) {
+            Set-SelectedProject $project
+            Show-ProjectActions
+            return
+        }
+        Write-Title $project.name
+        Write-KeyVal 'Project ID' $project.id
+        Write-KeyVal 'Framework' $(if ($project.framework) { $project.framework } else { 'Other' })
+        if ($project.targets.production.url) { Write-KeyVal 'Deployment' "https://$($project.targets.production.url)" }
+        Write-KeyVal 'Updated' (Format-Epoch $project.updatedAt)
+        Pause-Menu
     }
-    return $projects
 }
 
 # Action sub-menu shown right after a project is selected.
@@ -1284,20 +1382,27 @@ function Show-ProjectActions {
     while ($true) {
         if (-not $script:SelectedProject) { return }   # e.g. after a delete
         Clear-Screen
-        Write-Title ("Project :: {0}" -f $script:SelectedProject.name)
-        Write-KeyVal 'url' ("https://{0}" -f $script:SelectedProject.url) 'Green'
+        Write-Title ("{0} / {1}" -f $script:SelectedScope.Slug,$script:SelectedProject.name)
+        if ($script:SelectedProject.url) { Write-KeyVal 'url' ("https://{0}" -f $script:SelectedProject.url) 'Green' }
+        else { Write-Warn 'No verified production alias. Deploy or select the project again.' }
         Write-KeyVal 'id'  $script:SelectedProject.id 'Gray'
         Write-Host ""
-        Write-MenuItem '1' 'Configure environment variables'
-        Write-MenuItem '2' 'Deploy / redeploy relay code'
-        Write-MenuItem '3' 'Custom domains  (list / add / verify / remove)'
-        Write-MenuItem '4' 'Generate client config  (auto host + path, asks only UUID)'
-        Write-MenuItem '5' 'Run health check'
-        Write-MenuItem '6' 'Delete this project'
+        Write-MenuItem '1' 'Environment variables'
+        Write-MenuItem '2' 'Deploy or redeploy'
+        Write-MenuItem '3' 'Custom domains'
+        Write-MenuItem '4' 'Generate client config'
+        Write-MenuItem '5' 'Check HTTP endpoint'
+        Write-Rule
+        Write-MenuItem '6' 'Delete this project' -Danger
         Write-MenuItem '0' 'Back to main menu'
         $c = (Read-Host "  Choice").Trim()
-        if ($c -eq '0') { return }
+        if ($c -in @('0','q')) { return }
         Clear-Screen
+        if ($c -in @('4','5') -and !$script:SelectedProject.url) {
+            Write-Warn 'A verified production alias is required. Deploy or reopen the project.'
+            Pause-Menu
+            continue
+        }
         switch ($c) {
             '1' { Invoke-EnvMenu }     # self-paced sub-menu (no extra pause below)
             '2' { Deploy-Relay }
@@ -1312,20 +1417,7 @@ function Show-ProjectActions {
     }
 }
 
-function Select-Project {
-    $projects = Show-Projects
-    if (-not $projects -or @($projects).Count -eq 0) { Pause-Menu; return }
-    $projects = @($projects)
-    $sel = (Read-Host "  Select project number").Trim()
-    $idx = -1
-    if ([int]::TryParse($sel, [ref]$idx) -and $idx -ge 0 -and $idx -lt $projects.Count) {
-        Set-SelectedProject $projects[$idx]
-        Show-ProjectActions   # jump straight into actions (self-paced) for the chosen project
-    } else {
-        Write-Err "Invalid selection."
-        Pause-Menu
-    }
-}
+function Select-Project { Show-Projects -Pick }
 
 # Generate a natural-looking, lowercase, hyphenated project name. The words are
 # deliberately mundane (nature / colors / everyday objects) and avoid ALL
@@ -1380,7 +1472,7 @@ function Read-ProjectName {
 }
 
 function New-Project {
-    param([string]$Name)
+    param([string]$Name, [string[]]$Regions = @())
     if (-not (Ensure-Login)) { return $null }
     if (-not $Name) { $Name = Read-ProjectName }
     if (-not $Name) { return $null }
@@ -1391,8 +1483,14 @@ function New-Project {
     }
     # framework=null => "Other" (plain Node.js serverless function project, no Git).
     $body = [ordered]@{ name = $Name; framework = $null }
+    if ($Regions.Count) {
+        $body.resourceConfig = @{ functionDefaultRegions = @($Regions); fluid = $true }
+    }
     $res = Invoke-VercelApi -Method 'POST' -Path '/v11/projects' -Body $body
-    if (-not $res) { return $null }
+    if (!$res.id -or $res.accountId -cne $script:SelectedScope.Id) {
+        Write-Err 'Could not verify the new project and team. Configuration stopped.'
+        return $null
+    }
     Write-Ok ("Project created: {0}  (id: {1})" -f $res.name, $res.id)
     Set-SelectedProject $res
     return $res
@@ -1401,6 +1499,7 @@ function New-Project {
 function Remove-Project {
     if (-not (Ensure-Project)) { return }
     Write-Warn "You are about to DELETE this project:"
+    Write-Host "  Team: $($script:SelectedScope.Slug) ($($script:SelectedScope.Id))"
     Write-Host ("  Name: {0}" -f $script:SelectedProject.name)
     Write-Host ("  ID:   {0}" -f $script:SelectedProject.id)
     if (-not (Read-YesNo "Are you absolutely sure?" $false)) { Write-Info "Aborted."; return }
@@ -1414,40 +1513,54 @@ function Remove-Project {
     }
 }
 
-# Paginate the FULL project list for the current scope (Show-Projects only fetches
-# the first 100). Follows Vercel's pagination.next cursor via the 'until' param.
-function Get-AllProjects {
-    $all = @()
-    $until = $null
+# Projects can return a continuation token or a timestamp. Domains use timestamps.
+function Get-CollectionPages {
+    param([ValidateSet('projects','domains')][string]$Collection)
+    $projects = $Collection -eq 'projects'
+    if ($projects) { $script:ProjectListComplete = $false }
+    $path = if ($projects) { '/v10/projects' } else { "/v9/projects/$($script:SelectedProject.id)/domains" }
     $seen = @{}
-    $script:ProjectListComplete = $false
+    $ids = @{}
+    $query = @{ limit = '100' }
+    $items = New-Object System.Collections.Generic.List[object]
     while ($true) {
-        $q = @{ limit = '100' }
-        if ($until) { $q['until'] = [string]$until }
-        $res = Invoke-VercelApi -Method 'GET' -Path '/v9/projects' -Query $q
-        if (-not $res) { return $all }
-        if ($res.projects) { $all += @($res.projects) }
-        $next = if ($res.pagination -and $res.pagination.next) { [string]$res.pagination.next } else { $null }
-        if (-not $next) {
-            $script:ProjectListComplete = $true
-            return $all
+        $page = Invoke-VercelApi -Method GET -Path $path -Query $query
+        if (!$script:LastApiOk) { return }
+        $next = $null
+        if ($null -ne $page.$Collection) {
+            $entries = @($page.$Collection)
+            if ($projects -and $null -eq $page.pagination) { Write-Err 'Project pagination metadata missing.'; return }
+            $next = $page.pagination.next
+        } elseif ($projects -and ($page -is [array] -or $page.id)) {
+            $entries = @($page)
+        } else { Write-Err "Unexpected $Collection response."; return }
+        foreach ($entry in $entries) {
+            if ($projects -and (!$entry.id -or !$entry.name -or $entry.accountId -cne $script:SelectedScope.Id)) {
+                Write-Err 'Project ownership could not be verified. Listing stopped.'
+                return
+            }
+            $key = if ($projects) { $entry.id } else { $entry.name }
+            if (!$key) { Write-Err "Missing $Collection identifier."; return }
+            if (!$ids.ContainsKey($key)) { $items.Add($entry); $ids[$key] = $true }
         }
-        if ($seen.ContainsKey($next)) {
-            Write-Warn "Vercel returned a repeated project pagination cursor."
-            return $all
-        }
-        $seen[$next] = $true
-        $until = $next
+        if ($null -eq $next -or [string]$next -eq '') { break }
+        if ($seen.ContainsKey([string]$next)) { Write-Err "Repeated $Collection cursor."; return }
+        $seen[[string]$next] = $true
+        $query = @{ limit = '100' }
+        if ($projects -and [string]$next -notmatch '^\d+$') { $query.from = $next }
+        elseif ([string]$next -match '^\d+$') { $query.until = $next }
+        else { Write-Err 'Invalid timestamp cursor.'; return }
     }
+    if ($projects) { $script:ProjectListComplete = $true }
+    return $items.ToArray()
 }
 
+function Get-AllProjects { Get-CollectionPages -Collection projects }
 # Bulk-delete EVERY project in the current scope. Heavily gated: explicit yes/no
 # plus a typed confirmation phrase, since this is irreversible.
 function Remove-AllProjects {
     if (-not (Ensure-Login)) { return }
-    $scope = if ($script:SelectedScope.Kind -eq 'team') {
-        "team '$($script:SelectedScope.Slug)'"
-    } else { 'your personal account' }
+    $scope = "team '$($script:SelectedScope.Slug)' ($($script:SelectedScope.Id))"
 
     Write-Info ("Fetching all projects in {0} ..." -f $scope)
     $projects = @(Get-AllProjects)
@@ -1465,7 +1578,7 @@ function Remove-AllProjects {
 
     if (-not (Read-YesNo ("Delete ALL {0} project(s)?" -f $projects.Count) $false)) { Write-Info "Aborted."; return }
     $confirm = Read-Host "Type 'DELETE ALL' (exactly) to confirm"
-    if ($confirm -ne 'DELETE ALL') { Write-Err "Confirmation text did not match. Deletion aborted."; return }
+    if ($confirm -cne 'DELETE ALL') { Write-Err "Confirmation text did not match. Deletion aborted."; return }
 
     $ok = 0; $fail = 0
     $selectedId = if ($script:SelectedProject) { $script:SelectedProject.id } else { $null }
@@ -1488,14 +1601,14 @@ function Remove-AllProjects {
 # ----------------------------------------------------------------------------
 function Get-EnvVars {
     if (-not (Ensure-Project)) { return $null }
-    $res = Invoke-VercelApi -Method 'GET' -Path "/v9/projects/$($script:SelectedProject.id)/env"
-    if ($res -and $res.envs) { return @($res.envs) }
-    return @()
+    $res = Invoke-VercelApi -Method GET -Path "/v10/projects/$($script:SelectedProject.id)/env"
+    if ($null -ne $res.envs) { return $res.envs }
+    if ($res -is [array] -or $res.key) { return $res }
 }
 
 function Show-EnvVars {
-    $envs = Get-EnvVars
-    if ($null -eq $envs) { return }
+    $envs = @(Get-EnvVars)
+    if (!$script:LastApiOk) { return }
     if (@($envs).Count -eq 0) { Write-Info "No environment variables set."; return }
     Write-Title "Environment Variables"
     Write-Host ("{0,-16} {1,-12} {2,-26} {3}" -f 'KEY', 'TYPE', 'TARGET', 'VALUE') -ForegroundColor Cyan
@@ -1525,10 +1638,20 @@ function Set-EnvVar {
         type   = $Type
         target = $Target
     }
-    $null = Invoke-VercelApi -Method 'POST' `
+    $response = Invoke-VercelApi -Method 'POST' `
         -Path "/v10/projects/$($script:SelectedProject.id)/env" `
         -Body $body -Query @{ upsert = 'true' }
-    if ($script:LastApiOk) { Write-Ok ("Saved env: {0}" -f $Key) }
+    $confirmed = @($response.created | Where-Object { $_.key -ceq $Key })
+    if (!$script:LastApiOk -or $response.failed -or !$confirmed.Count) {
+        Write-Err "Vercel did not confirm the write for $Key."
+        return $false
+    }
+    if ($Target -contains 'production') {
+        if ($Key -ceq 'BACKEND_URL') { $script:SelectedProject.backendUrl = $Value }
+        if ($Key -ceq 'RELAY_PATH') { $script:SelectedProject.path = $Value }
+    }
+    Write-Ok ("Saved env: {0}" -f $Key)
+    return $true
 }
 
 function Remove-EnvVarInteractive {
@@ -1543,7 +1666,11 @@ function Remove-EnvVarInteractive {
         $e = $envs[$idx]
         if (Read-YesNo ("Remove '{0}'?" -f $e.key) $false) {
             $null = Invoke-VercelApi -Method 'DELETE' -Path "/v9/projects/$($script:SelectedProject.id)/env/$($e.id)"
-            if ($script:LastApiOk) { Write-Ok ("Removed '{0}'." -f $e.key) }
+            if ($script:LastApiOk) {
+                if ($e.key -ceq 'BACKEND_URL') { $script:SelectedProject.backendUrl = '' }
+                if ($e.key -ceq 'RELAY_PATH') { $script:SelectedProject.path = '' }
+                Write-Ok ("Removed '{0}'." -f $e.key)
+            }
         }
     } else {
         Write-Err "Invalid selection."
@@ -1554,17 +1681,17 @@ function Invoke-EnvMenu {
     if (-not (Ensure-Project)) { Pause-Menu; return }
     while ($true) {
         Clear-Screen
-        Write-Title ("Environment Variables :: {0}" -f $script:SelectedProject.name)
+        Write-Title ("{0} / Environment" -f $script:SelectedProject.name)
         Write-MenuItem '1' 'View existing variables'
-        Write-MenuItem '2' 'Add/Update BACKEND_URL'
-        Write-MenuItem '3' 'Add/Update Path        (client = inbound path)'
-        Write-MenuItem '4' 'Add/Update ALLOW_INSECURE'
-        Write-MenuItem '5' 'Add/Update custom KEY = VALUE'
-        Write-MenuItem '6' 'Remove a variable'
+        Write-MenuItem '2' 'Set backend URL'
+        Write-MenuItem '3' 'Set inbound path'
+        Write-MenuItem '4' 'Set backend TLS verification'
+        Write-MenuItem '5' 'Set a custom variable'
+        Write-MenuItem '6' 'Remove a variable' -Danger
         Write-MenuItem '7' 'Redeploy now (apply changes)'
         Write-MenuItem '0' 'Back to main menu'
         $c = (Read-Host "  Choice").Trim()
-        if ($c -eq '0') { return }
+        if ($c -in @('0','q')) { return }
         Clear-Screen
         switch ($c) {
             '1' { Show-EnvVars }
@@ -1574,27 +1701,25 @@ function Invoke-EnvMenu {
                     $v = Read-Host "BACKEND_URL (e.g. https://backend.example.com:8443)"
                     if (-not (Test-BackendUrl $v)) { Write-Warn "Enter a valid http(s) URL." }
                 }
-                Set-EnvVar -Key 'BACKEND_URL' -Value $v.Trim()
-                $script:SelectedProject.backendUrl = $v.Trim()
+                [void](Set-EnvVar -Key 'BACKEND_URL' -Value $v.Trim())
             }
             '3' {
                 Write-Info "The single path used by BOTH your client and your 3x-ui/Xray inbound."
                 Write-Info "Press Enter to accept the shown default; otherwise type your inbound path."
                 $p = Format-PathValue (Read-Host 'Path (must match your inbound) [/api]') '/api'
                 Write-Info ("Using path: {0}" -f $p)
-                Set-EnvVar -Key 'RELAY_PATH' -Value $p -Type 'plain'
-                $script:SelectedProject.path = $p
+                [void](Set-EnvVar -Key 'RELAY_PATH' -Value $p -Type 'plain')
             }
             '4' {
                 Write-Info "Y = skip backend TLS verification (self-signed cert). N = verify it."
                 $v = if (Read-YesNo "Allow insecure backend TLS (self-signed cert)?" $true) { '1' } else { '0' }
-                Set-EnvVar -Key 'ALLOW_INSECURE' -Value $v -Type 'plain'
+                [void](Set-EnvVar -Key 'ALLOW_INSECURE' -Value $v -Type 'plain')
             }
             '5' {
                 $k = Read-Host 'Key'
                 if (-not [string]::IsNullOrWhiteSpace($k)) {
                     $val = Read-Host 'Value'
-                    Set-EnvVar -Key $k.Trim() -Value $val
+                    [void](Set-EnvVar -Key $k.Trim() -Value $val)
                 }
             }
             '6' { Remove-EnvVarInteractive }
@@ -2064,6 +2189,9 @@ function Save-DeployedFiles {
     try {
         $safe = ($ProjectName -replace '[^a-zA-Z0-9._-]', '_')
         $root = Join-Path $script:ScriptDir (Join-Path 'projects' $safe)
+        # Separate mode snapshots so switching builds never removes a user's local files.
+        $modeFolder = if ($RelayJs) { 'node' } else { 'rewrite' }
+        $root = Join-Path $root $modeFolder
         if (-not (Test-Path $root)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
         $enc = New-Object System.Text.UTF8Encoding($false)   # UTF-8, no BOM
         # Only write the files that this build actually uploads. The rewrite build
@@ -2138,15 +2266,9 @@ function Invoke-HealthCheck {
     $PublicHost = $PublicHost.Replace('https://','').Replace('http://','').TrimEnd('/')
 
     Write-Title "Health Check"
-    Write-Host "A health check sends ONE harmless GET to your relay's public URL and reads the"
-    Write-Host "HTTP/platform headers, so you know the deploy actually works before pointing clients at it:" -ForegroundColor Gray
-    Write-Host "  - HTTP 2xx/4xx without a Vercel platform error = relay reached your backend." -ForegroundColor Gray
-    Write-Host "  - 502 Bad Gateway = relay is up, but the backend is unreachable" -ForegroundColor Gray
-    Write-Host "      (check BACKEND_URL host/port, firewall, or set ALLOW_INSECURE=1 for self-signed TLS)." -ForegroundColor Gray
-    Write-Host "  - 500 / FUNCTION_INVOCATION_FAILED = the function crashed (check env vars)." -ForegroundColor Gray
-    Write-Host "  - No response / timeout = DNS not propagated yet or a cold start; retry shortly." -ForegroundColor Gray
-    Write-Host ""
-    $url = "https://$PublicHost/"
+    $path = Format-PathValue (Get-CurrentRelayPath) '/api'
+    $url = "https://$PublicHost$path"
+    Write-Info "GET $url checks HTTP reachability only. Test authentication in your client."
     if (-not (Read-YesNo "Run a health check now?" $true)) {
         Write-Info ("Tip: you can test it any time with:  curl -i {0}" -f $url)
         return
@@ -2199,23 +2321,16 @@ function Invoke-HealthCheck {
             return
         }
         if ($res.Status -ge 300 -and $res.Status -lt 400) {
-            Write-Warn ("HTTP {0} redirect - the relay was not executed." -f $res.Status)
+            Write-Warn ("HTTP {0} redirect. Destination was not tested." -f $res.Status)
             if ($res.Location) { Write-Host ("  Redirect: {0}" -f $res.Location) -ForegroundColor Gray }
             return
         }
-        switch ($res.Status) {
-            502 {
-                Write-Warn ("HTTP 502 - relay is UP but the backend did not answer.")
-                Write-Host  "  Hint: verify BACKEND_URL host/port is reachable from the public internet;" -ForegroundColor Gray
-                Write-Host  "        for a self-signed backend cert set ALLOW_INSECURE=1 and redeploy." -ForegroundColor Gray
-            }
-            500 {
-                Write-Warn ("HTTP 500 - the function may have crashed. Check env vars / the deploy log.")
-            }
-            default {
-                Write-Ok ("HTTP {0} - relay is LIVE and forwarding to the backend." -f $res.Status)
-                Write-Host  "  (4xx/404 here is normal: a plain GET is not a real client handshake.)" -ForegroundColor Gray
-            }
+        if ($res.Status -ge 500) {
+            Write-Warn "HTTP $($res.Status). Check the deployment log and backend connectivity."
+        } elseif ($res.Status -ge 400) {
+            Write-Info "HTTP $($res.Status). The endpoint answered, but backend forwarding is unverified."
+        } else {
+            Write-Ok "HTTP $($res.Status). The public endpoint answered."
         }
     } else {
         Write-Warn ("No HTTP response: {0}" -f ($res.Error))
@@ -2232,7 +2347,7 @@ function Get-AndLogDeploymentEvents {
     param([string]$DepId, [bool]$ShowErrors = $false)
     if (-not $DepId) { return }
     $ev = Invoke-VercelApi -Method 'GET' -Path "/v3/deployments/$DepId/events" `
-        -Query @{ builds = '1'; direction = 'forward'; limit = '1000' }
+        -Query @{ builds = '1'; direction = 'forward' }
     if (-not $ev) { Add-LogLine "No build events returned." ; return }
 
     Add-LogLine "---- build events ----"
@@ -2262,28 +2377,42 @@ function Get-AndLogDeploymentEvents {
 }
 
 # Prompt for maxDuration with a plan-aware suggested default. Returns an int.
+function Get-DurationLimit {
+    param([bool]$Fluid = $true)
+    if ($script:ScopePlan -eq 'hobby') { if ($Fluid) { return 300 }; return 60 }
+    if ($script:ScopePlan -in @('pro','enterprise')) {
+        if ($Fluid) { return 800 }
+        if ($script:ScopePlan -eq 'enterprise') { return 900 }
+        return 300
+    }
+    return 60
+}
+
 function Get-MaxDurationInteractive {
-    $suggestedMd = Get-SuggestedMaxDuration
-    $planLabel = Format-PlanLabel -Plan $script:ScopePlan `
-        -BillingStatus $script:ScopeBillingStatus -Blocked $script:ScopeBlocked
-    Write-Info ("Deployment-scope plan: {0}. Suggested safe maxDuration: {1}s." -f $planLabel, $suggestedMd)
-    Write-Info "Fluid compute (default on new projects) allows higher: Hobby up to 300, Pro up to 800."
-    $raw = Read-Host ("maxDuration in seconds [{0}]" -f $suggestedMd)
-    [int]$md = $suggestedMd
-    if (-not [string]::IsNullOrWhiteSpace($raw)) { [void][int]::TryParse($raw.Trim(), [ref]$md) }
-    if ($md -lt 1) { $md = $suggestedMd }
-    Write-Info ("Using maxDuration = {0}s" -f $md)
-    return $md
+    param([bool]$Fluid = $true)
+    $suggested = Get-SuggestedMaxDuration
+    $limit = Get-DurationLimit -Fluid $Fluid
+    Write-Info "Standard duration range for this configuration is 1 to $limit seconds."
+    while ($true) {
+        $raw = Read-Host "maxDuration in seconds [$suggested]"
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $suggested }
+        $md = 0
+        if ([int]::TryParse($raw.Trim(), [ref]$md) -and $md -ge 1 -and $md -le $limit) { return $md }
+        Write-Warn "Enter a whole number between 1 and $limit."
+    }
 }
 
 # Region picker with plan-aware limits. Hobby supports one configurable region;
 # Pro and Enterprise can select multiple regions (subject to Vercel's plan limit).
 function Select-DeployRegions {
     param([string]$BackendUrl)
-    $regions = @(Select-FunctionRegions -BackendUrl $BackendUrl)
-    if ($script:ScopePlan -eq 'hobby' -and $regions.Count -gt 1) {
-        Write-Warn ("Hobby supports one Function region. Using the first selection: {0}." -f $regions[0])
-        $regions = @($regions[0])
+    while ($true) {
+        $regions = @(Select-FunctionRegions -BackendUrl $BackendUrl)
+        if ($script:ScopePlan -eq 'hobby' -and $regions.Count -gt 1) {
+            Write-Warn 'Hobby supports one region. Please select again.'
+        } elseif ($script:ScopePlan -eq 'pro' -and $regions.Count -gt 3) {
+            Write-Warn 'Pro supports up to three regions. Please select again.'
+        } else { break }
     }
     Write-Info ("Selected region(s): {0}" -f ($regions -join ', '))
     return $regions
@@ -2295,28 +2424,20 @@ function Select-DeployRegions {
 #             to the backend (no compute), but needs a valid public TLS cert.
 function Read-BuildMode {
     param([string]$Default = 'node')
-    Write-Title "Build type"
-    Write-Host "Two ways to run the relay on Vercel:" -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  [1] Node function" -ForegroundColor Cyan -NoNewline
-    Write-Host "  (api/relay.js serverless function)" -ForegroundColor DarkGray
-    Write-Host "      + Works with self-signed backend certs (ALLOW_INSECURE)." -ForegroundColor Gray
-    Write-Host "      + Backend URL is a runtime env var - change it without re-uploading code." -ForegroundColor Gray
-    Write-Host "      - Uses compute; Hobby supports one selected region and has a maxDuration cap." -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  [2] Rewrite / edge proxy" -ForegroundColor Cyan -NoNewline
-    Write-Host "  (vercel.json only, no Node)" -ForegroundColor DarkGray
-    Write-Host "      + No serverless function: no cold starts, no maxDuration limit, no compute." -ForegroundColor Gray
-    Write-Host "      + Served from Vercel's global edge rather than one selected Function region." -ForegroundColor Gray
-    Write-Host "      - Backend MUST present a VALID, publicly-trusted TLS certificate;" -ForegroundColor Yellow
-    Write-Host "        self-signed certs will NOT work (no insecure option at the edge)." -ForegroundColor Yellow
-    Write-Host "      - Backend URL is baked into vercel.json (changing it needs a redeploy)." -ForegroundColor Gray
-    Write-Host ""
+    Write-MenuItem '1' 'Node.js function'
+    Write-Info 'Choose regions and duration. Supports self-signed HTTPS.'
+    Write-Host ''
+    Write-MenuItem '2' 'Edge rewrite'
+    Write-Info 'No function required. The backend is stored in vercel.json.'
+    Write-Info 'Both modes accept HTTP. HTTPS rewrites require a trusted certificate.'
     $def = if ($Default -eq 'rewrite') { '2' } else { '1' }
-    $ans = (Read-Host ("Choose build  [1=Node, 2=Rewrite]  [{0}]" -f $def)).Trim()
-    if ([string]::IsNullOrWhiteSpace($ans)) { $ans = $def }
-    if ($ans -eq '2') { return 'rewrite' }
-    return 'node'
+    while ($true) {
+        $ans = (Read-Host "  Build mode [$def]").Trim()
+        if (!$ans) { $ans = $def }
+        if ($ans -eq '2') { return 'rewrite' }
+        if ($ans -eq '1') { return 'node' }
+        Write-Warn 'Choose 1 for Node.js or 2 for Rewrite.'
+    }
 }
 
 function Deploy-Relay {
@@ -2326,28 +2447,36 @@ function Deploy-Relay {
         [object] $Regions     = $null,  # non-null = use as-is (pre-collected); null = ask
         [string] $Mode        = ''      # 'node' | 'rewrite'; '' = ask interactively
     )
-    if (-not (Ensure-Project)) { return }
-
+    $script:DeploymentVerified = $false
+    if (!(Ensure-Project)) { return }
     Start-DeployLog -ProjectName $script:SelectedProject.name
 
     if ([string]::IsNullOrWhiteSpace($BackendUrl)) { $BackendUrl = $script:SelectedProject.backendUrl }
 
     # Pick the build (Node function vs. edge rewrite) unless the caller pre-selected it.
-    if ([string]::IsNullOrWhiteSpace($Mode)) { $Mode = Read-BuildMode }
+    if ([string]::IsNullOrWhiteSpace($Mode)) {
+        Write-Title ("Deploy / {0} / {1}" -f $script:SelectedScope.Slug,$script:SelectedProject.name)
+        $Mode = Read-BuildMode
+    }
     if ($Mode -ne 'rewrite') { $Mode = 'node' }
     Add-LogLine ("build mode: {0}" -f $Mode)
 
     if ($Mode -eq 'rewrite') {
         # ----- Rewrite / edge-proxy build: vercel.json only, no function -----
         # The backend origin is baked into vercel.json, so a valid URL is REQUIRED here.
-        if ([string]::IsNullOrWhiteSpace($BackendUrl)) { $BackendUrl = Get-CurrentBackendUrl }
+        if (!$BackendUrl) { $BackendUrl = Get-CurrentBackendUrl }
+        $enteredOrigin = !(Test-BackendUrl $BackendUrl)
         while ([string]::IsNullOrWhiteSpace($BackendUrl) -or -not (Test-BackendUrl $BackendUrl)) {
             if (-not [string]::IsNullOrWhiteSpace($BackendUrl)) { Write-Warn "Stored backend URL is invalid; re-enter it." }
             $BackendUrl = (Read-Host "Backend URL to proxy to (e.g. https://backend.example.com:8443)").Trim()
         }
-        $script:SelectedProject.backendUrl = $BackendUrl   # cache for redeploys/templates
-        Write-Warn "Rewrite mode requires a VALID public TLS certificate on the backend."
-        Write-Warn "Self-signed certs will fail at the edge - use the Node build for those."
+        if ($enteredOrigin -and !(Set-EnvVar -Key BACKEND_URL -Value $BackendUrl -Type plain)) {
+            Stop-DeployLog
+            return
+        }
+        if (([uri]$BackendUrl).Scheme -eq 'https') {
+            Write-Warn 'HTTPS rewrites require a publicly trusted backend certificate.'
+        } else { Write-Info 'The HTTP connection to the backend is unencrypted.' }
 
         $vj = Get-VercelJsonRewrite -BackendUrl $BackendUrl
         Write-LogBlock -Title 'vercel.json (rewrite)' -Content $vj
@@ -2363,25 +2492,38 @@ function Deploy-Relay {
             $script:SelectedProject.name) 'INFO'
     } else {
         # ----- Node function build (original): package.json + vercel.json + api/relay.js -----
-        # Backend URL is used only for the region auto-hint (not required to deploy).
-        if (($null -eq $Regions) -and [string]::IsNullOrWhiteSpace($BackendUrl)) {
-            $ans = Read-Host "Backend host/URL for region auto-hint (optional, Enter to skip)"
-            if (-not [string]::IsNullOrWhiteSpace($ans)) {
-                if ($ans -notmatch '^[a-zA-Z]+://') { $ans = 'https://' + $ans }
-                $BackendUrl = $ans
-            }
+        # A Node function reads BACKEND_URL at runtime, even after switching from a rewrite.
+        if (!$BackendUrl) { $BackendUrl = Get-CurrentBackendUrl }
+        if (!(Test-BackendUrl $BackendUrl)) {
+            Write-Err 'Set a readable production BACKEND_URL in menu [8] before deploying.'
+            Stop-DeployLog
+            return
         }
-
         # maxDuration + regions: use pre-collected values when supplied (guided flow),
         # otherwise prompt interactively (standalone redeploy).
         if ($MaxDuration -gt 0) { [int]$md = $MaxDuration; Write-Info ("Using maxDuration = {0}s" -f $md) }
-        else                    { [int]$md = Get-MaxDurationInteractive }
+        else { [int]$md = Get-MaxDurationInteractive -Fluid ($script:SelectedProject.fluid -ne $false) }
 
         if ($null -ne $Regions) { $regions = @($Regions); Write-Info ("Region(s): {0}" -f ($regions -join ', ')) }
         else                    { $regions = @(Select-DeployRegions -BackendUrl $BackendUrl) }
-        if ($script:ScopePlan -eq 'hobby' -and $regions.Count -gt 1) {
-            Write-Warn ("Hobby supports one Function region. Using the first selection: {0}." -f $regions[0])
-            $regions = @($regions[0])
+        if (!$regions.Count -or ($script:ScopePlan -eq 'hobby' -and $regions.Count -gt 1) -or
+            ($script:ScopePlan -eq 'pro' -and $regions.Count -gt 3) -or
+            $md -gt (Get-DurationLimit -Fluid ($script:SelectedProject.fluid -ne $false))) {
+            Write-Err 'Check the plan limits for the selected regions and duration.'
+            Stop-DeployLog
+            return
+        }
+        if (!(Compare-DeploymentRegions $regions $script:SelectedProject.regions).Matches) {
+            Write-Info "Updating project Function regions to $($regions -join ', ')."
+            $settings = @{ resourceConfig = @{ functionDefaultRegions = @($regions) } }
+            $updated = Invoke-VercelApi -Method PATCH -Path "/v9/projects/$($script:SelectedProject.id)" -Body $settings
+            if ($updated.id -cne $script:SelectedProject.id -or
+                !(Compare-DeploymentRegions $regions $updated.resourceConfig.functionDefaultRegions).Matches) {
+                Write-Err 'Could not verify project Function regions. Deployment stopped.'
+                Stop-DeployLog
+                return
+            }
+            $script:SelectedProject.regions = @($regions)
         }
 
         $pkg   = Get-PackageJson
@@ -2412,16 +2554,6 @@ function Deploy-Relay {
         files           = $files
         projectSettings = [ordered]@{ framework = $null }  # "Other" - no framework preset
     }
-    # Match Vercel CLI behavior: for source/inline deployments, regions must also
-    # be sent as a top-level deployment option. Keeping the same value in
-    # vercel.json makes the source self-describing, while this explicit field
-    # prevents the REST deployment from silently inheriting the project's iad1
-    # default (the bug caught by a live deployment audit).
-    if ($Mode -eq 'node' -and @($regions).Count -gt 0) {
-        $body['regions'] = @($regions)
-        Add-LogLine ("deployment payload regions=[{0}]" -f ($regions -join ','))
-    }
-
     Write-Info "Creating production deployment with inline files..."
     $res = Invoke-VercelApi -Method 'POST' -Path '/v13/deployments' -Body $body
     if (-not $res) { Write-Err "Deployment request failed."; Stop-DeployLog; return }
@@ -2449,33 +2581,47 @@ function Deploy-Relay {
                 if (-not $st) { break }
                 $state = if ($st.readyState) { $st.readyState } else { $st.status }
                 if ($state -ne $lastLogged) { Add-LogLine ("state: {0}" -f $state); $lastLogged = $state }
-                if ($state -in @('READY', 'ERROR', 'CANCELED')) {
+                if ($state -in @('ERROR','CANCELED') -or
+                    ($state -eq 'READY' -and ($st.aliasAssigned -or $st.aliasError))) {
                     $finalState = $state
                     $finalDeployment = $st
                     if ($st.errorMessage) { Add-LogLine ("errorMessage: {0}" -f $st.errorMessage) 'ERROR' }
                     if ($st.errorCode)    { Add-LogLine ("errorCode: {0}" -f $st.errorCode) 'ERROR' }
                     break
                 }
+                if (!$state) { Write-Err 'Missing deployment state.'; break }
                 $nextPoll = (Get-Date).AddSeconds(3)
             }
             $elapsed = [int]((Get-Date) - $start).TotalSeconds
-            Write-Host ("`r  {0}  building {1,-9} {2,3}s   " -f $frames[$fi % $frames.Count], $state.ToLower(), $elapsed) `
+            $phase = if ($state -eq 'READY') { 'assigning alias' } else { $state.ToLower() }
+            Write-Host ("`r  {0}  {1,-16} {2,3}s " -f $frames[$fi % $frames.Count], $phase, $elapsed) `
                 -ForegroundColor Cyan -NoNewline
             $fi++
             Start-Sleep -Milliseconds 110
         }
-        Write-Host ("`r" + (' ' * 44) + "`r") -NoNewline   # clear the spinner line
+        Write-Host ("`r" + (' ' * [math]::Min(40,(Get-ConsoleWidth))) + "`r") -NoNewline
     }
 
     # Always capture build events to the log; show error lines if it failed.
     Get-AndLogDeploymentEvents -DepId $depId -ShowErrors:($finalState -eq 'ERROR')
 
-    # The stable production host for the template/summary (short host, not the long URL).
-    $prodHost = "$($script:SelectedProject.name).vercel.app"
-    $script:SelectedProject.url = $prodHost
-
+    $prodHost = Get-ProductionHost $finalDeployment
     $deploymentConfigOk = $true
     if ($finalState -eq 'READY') {
+        if (!$prodHost) {
+            $script:SelectedProject.url = ''
+            Write-Err 'Build READY, but the production alias could not be verified. No client link generated.'
+            Stop-DeployLog
+            return
+        }
+        $script:SelectedProject.url = $prodHost
+        if ($Mode -eq 'node') {
+            if ($finalDeployment.nodeVersion) { Write-Info "Runtime: Node.js $($finalDeployment.nodeVersion)" }
+            if ($finalDeployment.nodeVersion -and $script:SelectedProject.runtime -and
+                $finalDeployment.nodeVersion -ne $script:SelectedProject.runtime) {
+                Write-Warn 'The deployed Node.js version differs from the project setting.'
+            }
+        }
         Write-Ok ("Build READY in {0}s." -f ([int]((Get-Date) - $start).TotalSeconds))
 
         # Do not trust a successful build alone: confirm Vercel placed the Node
@@ -2526,6 +2672,7 @@ function Deploy-Relay {
         else                  { Invoke-HealthCheck -PublicHost $prodHost }
 
         if ($deploymentConfigOk) {
+            $script:DeploymentVerified = $true
             New-QuickClientConfig -PublicHost $prodHost -Path (Get-CurrentRelayPath)
         } else {
             Write-Warn "Ready-to-use client config was not generated because region verification failed."
@@ -2590,9 +2737,7 @@ function Check-Domain {
 # (also used by the remove flow). The auto-assigned *.vercel.app host is tagged.
 function Show-DomainList {
     if (-not (Ensure-Project)) { return @() }
-    $res = Invoke-VercelApi -Method 'GET' -Path "/v9/projects/$($script:SelectedProject.id)/domains"
-    if (-not $res) { return @() }
-    $domains = @($res.domains)
+    $domains = @(Get-CollectionPages -Collection domains)
     Write-Title ("Domains :: {0}" -f $script:SelectedProject.name)
     if ($domains.Count -eq 0) { Write-Info "No domains attached."; return @() }
     for ($i = 0; $i -lt $domains.Count; $i++) {
@@ -2636,14 +2781,14 @@ function Invoke-DomainMenu {
     if (-not (Ensure-Project)) { Pause-Menu; return }
     while ($true) {
         Clear-Screen
-        Write-Title ("Custom Domains :: {0}" -f $script:SelectedProject.name)
+        Write-Title ("{0} / Domains" -f $script:SelectedProject.name)
         Write-MenuItem '1' 'List domains'
         Write-MenuItem '2' 'Add a custom domain'
         Write-MenuItem '3' 'Check / verify a domain'
-        Write-MenuItem '4' 'Remove a custom domain'
+        Write-MenuItem '4' 'Remove a custom domain' -Danger
         Write-MenuItem '0' 'Back to main menu'
         $c = (Read-Host "  Choice").Trim()
-        if ($c -eq '0') { return }
+        if ($c -in @('0','q')) { return }
         Clear-Screen
         switch ($c) {
             '1' { [void](Show-DomainList) }
@@ -2725,33 +2870,34 @@ function New-ClientTemplate {
     Write-Host $json
 }
 
-# Resolve the single relay path for templates: prefer the in-memory value, else
-# read RELAY_PATH (stored as plain, so its value is readable) from the project.
-function Get-CurrentRelayPath {
-    if ($script:SelectedProject -and $script:SelectedProject.path) { return $script:SelectedProject.path }
-    try {
-        foreach ($e in @(Get-EnvVars)) {
-            if ($e.key -eq 'RELAY_PATH' -and $e.value) {
-                if ($script:SelectedProject) { $script:SelectedProject.path = $e.value }
-                return $e.value
-            }
-        }
-    } catch { }
+# List responses contain ciphertext. Read only the requested production key.
+function Get-ProductionValue {
+    param([string]$Key)
+    $rows = @(Get-EnvVars | Where-Object { $_.key -ceq $Key -and $_.target -contains 'production' })
+    if ($rows.Count -ne 1) { return '' }
+    $row = $rows[0]
+    if ($row.type -eq 'plain') { return [string]$row.value }
+    if ($row.type -eq 'encrypted' -and $row.id) {
+        $item = Invoke-VercelApi -Method GET -Path "/v1/projects/$($script:SelectedProject.id)/env/$($row.id)"
+        if ($item.key -ceq $Key -and $item.decrypted -ne $false) { return [string]$item.value }
+    }
     return ''
 }
 
-# Resolve the backend URL for a redeploy: prefer the in-memory value, else read the
-# BACKEND_URL env var (readable only when it was stored plain, i.e. a rewrite build).
+function Get-CurrentRelayPath {
+    if ($script:SelectedProject.path) { return $script:SelectedProject.path }
+    $path = Get-ProductionValue 'RELAY_PATH'
+    if ($path) { $script:SelectedProject.path = $path }
+    return $path
+}
+
 function Get-CurrentBackendUrl {
-    if ($script:SelectedProject -and $script:SelectedProject.backendUrl) { return $script:SelectedProject.backendUrl }
-    try {
-        foreach ($e in @(Get-EnvVars)) {
-            if ($e.key -eq 'BACKEND_URL' -and $e.value) {
-                if ($script:SelectedProject) { $script:SelectedProject.backendUrl = $e.value }
-                return $e.value
-            }
-        }
-    } catch { }
+    if ($script:SelectedProject.backendUrl) { return $script:SelectedProject.backendUrl }
+    $value = Get-ProductionValue 'BACKEND_URL'
+    if (Test-BackendUrl $value) {
+        $script:SelectedProject.backendUrl = $value
+        return $value
+    }
     return ''
 }
 
@@ -2759,9 +2905,9 @@ function Get-CurrentBackendUrl {
 function Get-ProjectCustomDomains {
     if (-not $script:SelectedProject) { return @() }
     try {
-        $res = Invoke-VercelApi -Method 'GET' -Path "/v9/projects/$($script:SelectedProject.id)/domains"
-        if ($res -and $res.domains) {
-            return @($res.domains |
+        $domains = @(Get-CollectionPages -Collection domains)
+        if ($domains.Count) {
+            return @($domains |
                 Where-Object { $_.verified -and ($_.name -notlike '*.vercel.app') } |
                 ForEach-Object { $_.name })
         }
@@ -2842,8 +2988,9 @@ function New-QuickClientConfig {
 # ----------------------------------------------------------------------------
 function Show-FinalSummary {
     if (-not $script:SelectedProject) { return }
-    Write-Title "Deployment Summary"
+    Write-Title "Production deployment verified"
     $lines = @(
+        ("Team       {0}" -f $script:SelectedScope.Slug),
         ("Project    {0}" -f $script:SelectedProject.name),
         ("Public URL https://{0}" -f $script:SelectedProject.url)
     )
@@ -2857,9 +3004,9 @@ function Show-FinalSummary {
 
 function Invoke-GuidedDeploy {
     if (-not (Ensure-Login)) { return }
-    Write-Title "Create & Deploy New Relay Project"
-    Write-Info "All settings are collected first. Nothing is created in your account until"
-    Write-Info "you confirm - so quitting now leaves NO empty project behind."
+    Write-DeployStep 1 'Project and backend'
+    Write-KeyVal 'Team' $script:SelectedScope.Slug 'Cyan'
+    Write-Info 'Review all settings before creating the project.'
 
     # --- 1) Collect everything (no API writes yet) ----------------------------
     $name = Read-ProjectName
@@ -2872,31 +3019,34 @@ function Invoke-GuidedDeploy {
     }
     $backend = $backend.Trim()
 
-    Write-Info "Path: the single path your client uses AND your 3x-ui/Xray inbound listens on."
-    Write-Info "It is forwarded to the backend unchanged - both sides must use this same value."
-    Write-Info "Press Enter to accept the shown default; otherwise type your inbound path."
+    Write-Info 'Use the same path as your inbound.'
     $path = Format-PathValue (Read-Host "Path (must match your inbound) [/api]") '/api'
     Write-Info ("Using path: {0}" -f $path)
 
     # Choose the build (Node serverless function vs. function-less edge rewrite).
+    Write-DeployStep 2 'Choose how to run the relay'
     $mode = Read-BuildMode
 
     if ($mode -eq 'node') {
-        Write-Info "ALLOW_INSECURE: Y = do NOT verify the backend's TLS certificate (needed for a"
-        Write-Info "self-signed cert). N = verify it (use only if the backend has a valid CA cert)."
-        $insecure = if (Read-YesNo "Allow insecure backend TLS (self-signed cert)?" $true) { '1' } else { '0' }
+        $insecure = '0'
+        if (([uri]$backend).Scheme -eq 'https') {
+            $insecure = if (Read-YesNo "Allow insecure backend TLS (self-signed cert)?" $true) { '1' } else { '0' }
+        }
         $md      = Get-MaxDurationInteractive
         $regions = @(Select-DeployRegions -BackendUrl $backend)
     } else {
-        Write-Warn "Rewrite mode proxies at Vercel's edge and CANNOT skip backend TLS verification."
-        Write-Warn "Your backend must serve a valid, publicly-trusted certificate on the URL above."
+        if (([uri]$backend).Scheme -eq 'https') {
+            Write-Warn 'HTTPS rewrites require a publicly trusted backend certificate.'
+        }
         $insecure = '0'; $md = 0; $regions = @()
     }
 
     # --- 2) Review + confirm BEFORE creating anything -------------------------
-    Write-Title "Review - nothing created yet"
+    Write-DeployStep 3 'Review before creating'
+    Write-KeyVal 'Team' $script:SelectedScope.Slug 'Cyan'
     if ($mode -eq 'node') {
         $insecureLabel = if ($insecure -eq '1') { 'yes (skip backend TLS verify)' } else { 'no (verify backend TLS)' }
+        if (([uri]$backend).Scheme -eq 'http') { $insecureLabel = 'N/A (HTTP is unencrypted)' }
         Write-Box -Color Yellow -TextColor White -Lines @(
             ("Project name    {0}" -f $name),
             ("Build           Node function (api/relay.js)"),
@@ -2907,12 +3057,13 @@ function Invoke-GuidedDeploy {
             ("Region(s)       {0}" -f ($regions -join ', '))
         )
     } else {
+        $transport = if (([uri]$backend).Scheme -eq 'https') { 'HTTPS (verified at edge)' } else { 'HTTP (unencrypted)' }
         Write-Box -Color Yellow -TextColor White -Lines @(
             ("Project name    {0}" -f $name),
             ("Build           Rewrite / edge proxy (vercel.json only, no function)"),
             ("Backend URL     {0}" -f $backend),
             ("Path            {0}" -f $path),
-            ("TLS to backend  verified at edge (valid public cert REQUIRED)")
+            ("Backend link    {0}" -f $transport)
         )
     }
     Write-Host ""
@@ -2922,27 +3073,18 @@ function Invoke-GuidedDeploy {
     }
 
     # --- 3) Now create + configure + deploy (uses pre-collected values) -------
-    $proj = New-Project -Name $name
+    Write-DeployStep 4 'Create and deploy'
+    $proj = New-Project -Name $name -Regions $regions
     if (-not $proj) { return }
 
     Write-Info "Setting environment variables..."
-    Set-EnvVar -Key 'RELAY_PATH' -Value $path -Type 'plain'   # the single agreed path (visible)
-    if ($mode -eq 'node') {
-        # Node function reads these at runtime.
-        Set-EnvVar -Key 'BACKEND_URL'    -Value $backend
-        Set-EnvVar -Key 'ALLOW_INSECURE' -Value $insecure -Type 'plain'
-    } else {
-        # Rewrite build bakes the backend into vercel.json; store it (visible) so a
-        # later redeploy/select can recover it without re-typing.
-        Set-EnvVar -Key 'BACKEND_URL' -Value $backend -Type 'plain'
-    }
-
-    # Cache backend URL + path so redeploys/templates can reuse them.
-    $script:SelectedProject.backendUrl = $backend
-    $script:SelectedProject.path       = $path
+    if (!(Set-EnvVar -Key 'RELAY_PATH' -Value $path -Type 'plain')) { return }
+    $storage = if ($mode -eq 'node') { 'encrypted' } else { 'plain' }
+    if (!(Set-EnvVar -Key 'BACKEND_URL' -Value $backend -Type $storage)) { return }
+    if ($mode -eq 'node' -and !(Set-EnvVar -Key 'ALLOW_INSECURE' -Value $insecure -Type 'plain')) { return }
 
     Deploy-Relay -BackendUrl $backend -MaxDuration $md -Regions $regions -Mode $mode
-
+    if (!$script:DeploymentVerified) { return }
     if (Read-YesNo "Add a custom domain now?" $false) { Add-Domain }
 
     Show-FinalSummary
@@ -2951,13 +3093,27 @@ function Invoke-GuidedDeploy {
 # ----------------------------------------------------------------------------
 # Main menu loop
 # ----------------------------------------------------------------------------
-# One menu row: dim group indent, cyan key, white label.
 function Write-MenuItem {
-    param([string]$Key, [string]$Label)
-    Write-Host ("    {0,-4}" -f ("[$Key]")) -ForegroundColor Cyan -NoNewline
-    Write-Host (" $Label") -ForegroundColor White
+    param([string]$Key, [string]$Label, [switch]$Danger, [int]$Cell = 0)
+    $color = if ($Danger) { 'Red' } else { 'Cyan' }
+    Write-Host ("  {0,-5}" -f "[$Key]") -ForegroundColor $color -NoNewline
+    if ($Cell) { Write-Host ($Label.PadRight($Cell - 7)) -ForegroundColor White -NoNewline }
+    else { Write-Host $Label -ForegroundColor White }
 }
-function Write-MenuGroup { param([string]$T) Write-Host ("  $T") -ForegroundColor DarkGray }
+
+function Write-MenuSection {
+    param([string]$Heading, [string[]]$Actions, [switch]$Danger)
+    $width = Get-ConsoleWidth
+    $columns = if ($width -ge 60) { 2 } else { 1 }
+    $cell = [int][math]::Floor($width / $columns)
+    $color = if ($Danger) { 'Red' } else { 'DarkCyan' }
+    Write-Host ("  $Heading  " + ([string]$script:Ui.H * ($width - $Heading.Length - 2))) -ForegroundColor $color
+    for ($i = 0; $i -lt $Actions.Count; $i++) {
+        $key, $label = $Actions[$i] -split ' ',2
+        $pad = if ($columns -eq 2 -and $i % 2 -eq 0 -and $i+1 -lt $Actions.Count) { $cell } else { 0 }
+        Write-MenuItem $key $label -Cell $pad -Danger:$Danger
+    }
+}
 
 function Format-MenuField {
     param([string]$Value, [int]$Width)
@@ -2969,77 +3125,58 @@ function Format-MenuField {
     return $Value.PadRight($Width)
 }
 
-function Write-MenuStatusRow {
-    param(
-        [string]$Label1, [string]$Value1, [System.ConsoleColor]$Color1,
-        [string]$Label2, [string]$Value2, [System.ConsoleColor]$Color2
-    )
-    $u = $script:Ui
-    Write-Host ('  ' + [string]$u.V + ' ') -ForegroundColor DarkCyan -NoNewline
-    Write-Host (Format-MenuField $Label1 11) -ForegroundColor DarkGray -NoNewline
-    Write-Host (Format-MenuField $Value1 23) -ForegroundColor $Color1 -NoNewline
-    Write-Host (Format-MenuField $Label2 12) -ForegroundColor DarkGray -NoNewline
-    Write-Host (Format-MenuField $Value2 25) -ForegroundColor $Color2 -NoNewline
-    Write-Host ([string]$u.V) -ForegroundColor DarkCyan
+function Write-WorkspaceRow {
+    param([string]$Label, [string]$Value, [string]$Detail, [string]$Color = 'White')
+    $width = Get-ConsoleWidth
+    $right = if ($width -ge 60) { [Math]::Min(28,$Detail.Length + 2) } else { 0 }
+    Write-Host ('  ' + $Label.PadRight(10)) -ForegroundColor Gray -NoNewline
+    Write-Host (Format-MenuField $Value ($width - 10 - $right)) -ForegroundColor $Color -NoNewline
+    if ($right) { Write-Host (Format-MenuField $Detail $right).Trim().PadLeft($right) -ForegroundColor Gray }
+    else { Write-Host '' }
 }
 
 function Show-Menu {
-    $loggedIn = [bool]$script:Token
-    $identity = if ($script:Account -and $script:Account.username) { [string]$script:Account.username }
-                elseif ($loggedIn) { '(validating)' } else { 'not logged in' }
-    $personalPlan = if ($script:Account) {
-        Format-PlanLabel -Plan $script:PersonalPlan -BillingStatus $script:PersonalBillingStatus `
-            -Blocked $script:PersonalBlocked
-    } else { '-' }
-    $scope = if ($script:SelectedScope -and $script:SelectedScope.Kind -eq 'team') {
-        "Team $($script:SelectedScope.Slug)"
-    } elseif ($script:SelectedScope) { "Personal $($script:SelectedScope.Name)" }
-      elseif ($loggedIn) { '(not selected)' } else { '-' }
-    $scopePlan = if ($script:SelectedScope) {
-        Format-PlanLabel -Plan $script:ScopePlan -BillingStatus $script:ScopeBillingStatus `
-            -Blocked $script:ScopeBlocked
-    } else { '-' }
-    $identityColor = if ($loggedIn) { 'Green' } else { 'Red' }
-    $scopeColor = if ($script:SelectedScope) { 'Green' } else { 'Red' }
-    $proj  = if ($script:SelectedProject) { $script:SelectedProject.name } else { '(none selected)' }
-    $prof  = if ($script:ActiveProfile) { $script:ActiveProfile } else { '-' }
-
-    Write-Host ""
-    $u = $script:Ui
-    # Three rows clearly separate signed-in identity, personal workspace, and
-    # the deployment scope whose plan/limits are applied to every API action.
-    Write-Host ('  ' + [string]$u.TL + ([string]$u.H * 72) + [string]$u.TR) -ForegroundColor DarkCyan
-    Write-MenuStatusRow 'Identity:' $identity $identityColor 'Personal:' $personalPlan 'White'
-    Write-MenuStatusRow 'Deploy:' $scope $scopeColor 'Scope plan:' $scopePlan 'White'
-    Write-MenuStatusRow 'Project:' $proj 'Cyan' 'Profile:' $prof 'White'
-    Write-Host ('  ' + [string]$u.BL + ([string]$u.H * 72) + [string]$u.BR) -ForegroundColor DarkCyan
-
-    Write-Host ""
-    Write-MenuGroup 'IDENTITY & SCOPE'
-    Write-MenuItem '1'  'Login with Vercel token'
-    Write-MenuItem '2'  'Load / switch saved profile'
-    Write-MenuItem '3'  'Identity & scope info'
-    Write-MenuItem '4'  'Deployment-scope usage & status'
-    Write-MenuItem '15' 'Switch deployment scope'
-    Write-Host ""
-    Write-MenuGroup 'PROJECT'
-    Write-MenuItem '5'  'List projects'
-    Write-MenuItem '6'  'New relay project  (guided deploy)'
-    Write-MenuItem '7'  'Select / open a project'
-    Write-Host ""
-    Write-MenuGroup 'CONFIGURE & DEPLOY'
-    Write-MenuItem '8'  'Environment variables'
-    Write-MenuItem '9'  'Deploy / redeploy relay'
-    Write-MenuItem '10' 'Custom domains  (list / add / verify / remove)'
-    Write-Host ""
-    Write-MenuGroup 'TOOLS'
-    Write-MenuItem '11' 'Generate client template'
-    Write-MenuItem '12' 'Delete selected project'
-    Write-MenuItem '13' 'Delete ALL projects'
-    Write-MenuItem '14' 'Delete saved profile'
-    Write-MenuItem '0'  'Exit'
-    Write-Host ""
-    Write-Tip (Get-RandomTip)
+    Show-Banner -Compact
+    $user = if ($script:Account.username) { $script:Account.username } else { 'Signed out' }
+    $profileName = if ($script:ActiveProfile) { "Profile / $script:ActiveProfile" } else { '' }
+    $team = if ($script:SelectedScope) { $script:SelectedScope.Slug } else { 'No team selected' }
+    $plan = if ($script:SelectedScope) {
+        Format-PlanLabel -Plan $script:ScopePlan -BillingStatus $script:ScopeBillingStatus -Blocked $script:ScopeBlocked
+    } else { '' }
+    $project = if ($script:SelectedProject) { $script:SelectedProject.name } else { 'No project selected' }
+    $state = if ($script:SelectedProject.url) { 'Alias verified' } else { '' }
+    if ((Get-ConsoleWidth) -lt 60 -and $plan) { $team += " / $plan" }
+    Write-WorkspaceRow 'Account' $user $profileName
+    Write-WorkspaceRow 'Team' $team $plan
+    Write-WorkspaceRow 'Project' $project $state 'Cyan'
+    Write-Host ''
+    Write-MenuSection 'WORKSPACE' @(
+        '1 Sign in with token', '2 Switch profile',
+        '3 Account details', '4 Usage and billing',
+        '15 Switch team', '5 Browse projects'
+    )
+    Write-Host ''
+    Write-MenuSection 'RELAY' @(
+        '6 Create and deploy', '7 Open project',
+        '8 Environment variables', '9 Redeploy',
+        '10 Custom domains', '11 Client template'
+    )
+    Write-Host ''
+    Write-MenuSection 'DELETION' @(
+        '12 Selected project', '13 All team projects', '14 Saved profile'
+    ) -Danger
+    Write-Rule
+    $hint = if (!$script:Token) { 'Sign in [1] or load a profile [2]' }
+            elseif (!$script:SelectedScope) { 'Choose a team [15]' }
+            elseif (!$script:SelectedProject) { 'Create [6] or open a project [7]' }
+            else { 'Enter opens project tools   [9] Redeploy' }
+    if ((Get-ConsoleWidth) -ge 60) {
+        Write-Host ('  ' + $hint.PadRight((Get-ConsoleWidth) - 8)) -ForegroundColor Gray -NoNewline
+        Write-Host '[0] Exit' -ForegroundColor Cyan
+    } else {
+        if ($script:SelectedProject) { Write-Info 'Enter opens project tools' }
+        Write-MenuItem '0' 'Exit'
+    }
 }
 
 function Main {
@@ -3062,8 +3199,12 @@ function Main {
     while ($true) {
         Clear-Screen
         Show-Menu
-        $choice = (Read-Host "  Select an option").Trim()
-        if ($choice -eq '0') {
+        $choice = (Read-Host "  Choose an action").Trim()
+        if (!$choice) {
+            if ($script:SelectedProject) { Show-ProjectActions }
+            continue
+        }
+        if ($choice -in @('0','q','exit')) {
             Clear-Screen
             Write-Host ""
             Write-Host "  Goodbye." -ForegroundColor Cyan
@@ -3090,7 +3231,7 @@ function Main {
         }
         # Self-paced sub-menus handle their own pacing; leaf screens are held so
         # their output can be read before the next clear.
-        if ($choice -notin @('7','8','10')) { Pause-Menu }
+        if ($choice -notin @('5','7','8','10')) { Pause-Menu }
     }
 }
 

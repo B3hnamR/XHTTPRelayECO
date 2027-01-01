@@ -20,7 +20,7 @@
 # ============================================================================
 set -euo pipefail
 
-PS_FALLBACK_VERSION="7.4.6"   # used only if the latest tag can't be fetched
+PS_FALLBACK_VERSION="7.7.1"   # used only if the latest tag can't be fetched
 
 # --- pretty output ----------------------------------------------------------
 if [ -t 1 ]; then
@@ -78,7 +78,7 @@ fetch_stdout() { # $1=url  (prints body; empty on failure)
 }
 
 # --- install a user-local PowerShell 7 (no sudo) ---------------------------
-install_pwsh() {
+install_pwsh() (
     command -v tar >/dev/null 2>&1 || die "Need 'tar' to unpack PowerShell. Please install it and re-run."
 
     # CPU architecture.
@@ -91,43 +91,56 @@ install_pwsh() {
     esac
 
     # libc flavor: Alpine and other musl systems need the -musl- build.
-    local suffix="$arch"
-    if [ -f /etc/alpine-release ] || (ldd --version 2>&1 | grep -qi musl); then
-        suffix="musl-$arch"
-    fi
+    local platform
+    case "$(uname -s)" in
+        Linux)
+            platform="linux-$arch"
+            if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; then
+                [ "$arch" = x64 ] || die "No bundled musl build for $arch. Install PowerShell 7 manually."
+                platform="linux-musl-$arch"
+            fi ;;
+        Darwin) platform="osx-$arch" ;;
+        *) die "Use this launcher on Linux or macOS." ;;
+    esac
 
     # Latest release tag, with a pinned fallback. The '|| true' keeps a failed
     # fetch/grep (e.g. offline or rate-limited) from aborting under 'set -e'.
     local tag ver
     tag="$( { fetch_stdout https://api.github.com/repos/PowerShell/PowerShell/releases/latest \
-           | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1; } || true )"
+           | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"(v[0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' | head -1; } || true )"
     ver="${tag#v}"
     [ -n "$ver" ] || ver="$PS_FALLBACK_VERSION"
 
-    local file="powershell-${ver}-linux-${suffix}.tar.gz"
+    local file="powershell-${ver}-${platform}.tar.gz"
     local url="https://github.com/PowerShell/PowerShell/releases/download/v${ver}/${file}"
 
-    info "Installing PowerShell ${ver} (linux-${suffix}) into: $PS_BASE"
+    info "Installing PowerShell ${ver} (${platform}) into: $PS_BASE"
     info "Source: $url"
     local tmp; tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' RETURN
+    trap 'rm -rf -- "$tmp"' EXIT
 
     fetch "$url" "$tmp/$file" || die "Download failed: $url"
+    mkdir -p "$tmp/runtime"
+    tar -xzf "$tmp/$file" -C "$tmp/runtime" || die "Failed to extract $file"
+    chmod +x "$tmp/runtime/pwsh"
+    "$tmp/runtime/pwsh" -NoProfile -Version >/dev/null || die "PowerShell cannot start. Check runtime libraries or install your distribution's PowerShell package."
     mkdir -p "$PS_BASE"
-    tar -xzf "$tmp/$file" -C "$PS_BASE" || die "Failed to extract $file"
+    cp -R "$tmp/runtime/." "$PS_BASE/"
     chmod +x "$PS_BASE/pwsh" 2>/dev/null || true
     [ -x "$PS_BASE/pwsh" ] || die "PowerShell did not unpack as expected (no $PS_BASE/pwsh)."
 
     # Convenience symlink so `pwsh` is callable later if ~/.local/bin is on PATH.
     mkdir -p "$LOCAL_BIN"
-    ln -sf "$PS_BASE/pwsh" "$LOCAL_BIN/pwsh" 2>/dev/null || true
+    if [ ! -e "$LOCAL_BIN/pwsh" ] && [ ! -L "$LOCAL_BIN/pwsh" ]; then
+        ln -s "$PS_BASE/pwsh" "$LOCAL_BIN/pwsh" 2>/dev/null || true
+    fi
 
     ok "PowerShell ${ver} installed."
     case ":$PATH:" in
         *":$LOCAL_BIN:"*) : ;;
         *) info "Tip: add '$LOCAL_BIN' to your PATH to run 'pwsh' directly later." ;;
     esac
-}
+)
 
 # --- main -------------------------------------------------------------------
 PWSH=""

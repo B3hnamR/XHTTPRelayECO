@@ -2,6 +2,20 @@
 
 All notable changes to XHTTP Relay Deployer are documented here.
 
+## [2.1.0] - 2027-01-01
+
+- Fixed Linux profile permissions and discovery of dot-prefixed profiles. Preserve existing vault keys on read errors.
+- Select the correct PowerShell archive by operating system and CPU, check it before installation and clean up failed downloads.
+
+- Redesigned the terminal with a responsive menu, visible team and project, separate deletion actions, searchable project pages and four guided deployment steps.
+- Updated project and environment lists to v10. Read encrypted production settings through the individual v1 endpoint.
+- Require explicit team selection and verify ownership before project operations. Legacy Personal preferences prompt for a team.
+- Paginate projects and domains, stop on incomplete responses, and retry transient read failures only.
+- Set Node regions in project settings and `vercel.json`. Check plan limits, production aliases and reported regions before offering a client link.
+- Stop guided deployments on failed environment writes. Probe the configured HTTP path and distinguish reachability from authentication.
+- Keep HTTP and HTTPS available, preserve visible local diagnostics and separate Node and Rewrite snapshots.
+- Show paid-team billing charges separately from verified dashboard usage. Added offline tests and public schema validation.
+
 ## [2.0.0] - 2026-07-27
 
 > [!NOTE]
